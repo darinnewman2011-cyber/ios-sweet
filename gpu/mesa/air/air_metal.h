@@ -1417,6 +1417,8 @@ struct rwa_texture *rwa_texture_from_panel(struct rwa_device *device,
 					   unsigned offset, unsigned row_bytes, char *why, size_t why_size);
 int rwa_texture_scale(struct rwa_texture *dst, const unsigned dst_rect[4], struct rwa_texture *src,
 		      const unsigned src_rect[4], char *why, size_t why_size);
+/* per-stage time of rwa_render_draw since the last call (a sentence into out); resets the counters */
+int rwa_draw_profile(char *out, size_t size);
 int rwa_texture_copy(struct rwa_texture *dst, unsigned dst_level, unsigned dst_slice,
 		     const unsigned dst_origin[3], struct rwa_texture *src, unsigned src_level,
 		     unsigned src_slice, const unsigned src_origin[3], const unsigned size[3],

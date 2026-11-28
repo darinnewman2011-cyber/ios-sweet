@@ -8090,11 +8090,33 @@ attachment_shape_fits(const struct rwa_texture *t, unsigned samples, int index,
    return true;
 }
 
+/* 2026-11-28 speed: where a draw's time goes inside this library, stage by stage (ns, summed since the
+ * last rwa_draw_profile): 0 checks + surfaces, 1 set_framebuffer_state, 2 viewport/states/vertex buffers,
+ * 3 resource binding (bind_stage) + clears + scissor, 4 draw_vbo, 5 finish/unbind/framebuffer reset. */
+static uint64_t rwa_pf[6], rwa_pf_draws;
+#define RWA_PF(i) do { uint64_t pf_now_ = os_time_get_nano(); rwa_pf[i] += pf_now_ - pf_last; pf_last = pf_now_; } while (0)
+
+int
+rwa_draw_profile(char *out, size_t size)
+{
+   RWA_GUARD();
+   uint64_t n = rwa_pf_draws ? rwa_pf_draws : 1;
+   int k = snprintf(out, size, "%llu draws, us each: checks+surfaces %.0f, set_fb %.0f, states+vbufs %.0f, "
+                    "bind resources+clear %.0f, draw_vbo %.0f, finish+unbind %.0f",
+                    (unsigned long long)rwa_pf_draws, rwa_pf[0] / 1e3 / n, rwa_pf[1] / 1e3 / n, rwa_pf[2] / 1e3 / n,
+                    rwa_pf[3] / 1e3 / n, rwa_pf[4] / 1e3 / n, rwa_pf[5] / 1e3 / n);
+   memset(rwa_pf, 0, sizeof(rwa_pf));
+   rwa_pf_draws = 0;
+   return k;
+}
+
+
 int
 rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                 char *why, size_t why_size)
 {
    RWA_GUARD();
+   uint64_t pf_last = os_time_get_nano();
    struct rwa_device *device = render->device;
    struct pipe_context *pipe = device->pipe;
    const char *fname = render->finfo.entry_point ? render->finfo.entry_point
@@ -8409,7 +8431,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       fb.zsbuf = zsurf;
    }
+   RWA_PF(0);
    pipe->set_framebuffer_state(pipe, &fb);
+   RWA_PF(1);
 
    /* The viewport, and now its z as well. Gallium's window depth is
     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
@@ -8534,6 +8558,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
    int rc = -1;
+   RWA_PF(2);
    if (bind_stage(device, PIPE_SHADER_FRAGMENT, &render->finfo, render->frag_slots,
                   render->fs_ubo_extent, render->frag_own_sampler,
                   render->frag_compare_sampler,
@@ -8624,7 +8649,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          scissor.maxy = (uint16_t)MIN2(draw->scissor[1] + draw->scissor[3], h);
       }
       pipe->set_scissor_states(pipe, 0, 1, &scissor);
+      RWA_PF(3);
       pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
+      RWA_PF(4);
    }
 
    /* Waited for here, on the same grounds as a dispatch: a picture that was never drawn
@@ -8649,6 +8676,8 @@ unbind:
    pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
    (void)surf;
    (void)zsurf;   /* the textures' own: kept for the next draw into them */
+   RWA_PF(5);
+   rwa_pf_draws++;
    return rc;
 }
 

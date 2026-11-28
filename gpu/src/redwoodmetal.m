@@ -558,6 +558,7 @@ static struct {
 						  unsigned, unsigned, char *, size_t);
 	int (*texture_scale)(struct rwa_texture *, const unsigned[4], struct rwa_texture *, const unsigned[4],
 			     char *, size_t);
+	int (*draw_profile)(char *, size_t);
 } mesa;
 
 /* Loaded once, and its absence is an answer rather than a crash: without the GPU there is
@@ -650,6 +651,7 @@ mesa_available(void)
 	*(void **)&mesa.texture_mipmaps = dlsym(mesa.handle, "rwa_texture_mipmaps");
 	*(void **)&mesa.texture_from_panel = dlsym(mesa.handle, "rwa_texture_from_panel");
 	*(void **)&mesa.texture_scale = dlsym(mesa.handle, "rwa_texture_scale");
+	*(void **)&mesa.draw_profile = dlsym(mesa.handle, "rwa_draw_profile");
 	if (mesa.device_open == NULL || mesa.compute_create == NULL || mesa.dispatch == NULL ||
 	    mesa.texture_create == NULL || mesa.sampler_create == NULL) {
 		/* rwa_dispatch's arguments changed when textures were added to the contract, so
@@ -1619,6 +1621,12 @@ rw_perf_tick(void)
 		    p.draw_ns / 1e3 / p.draw_calls, p.gallium_ns / 1e3 / p.draw_calls,
 		    p.draw_ns ? 100.0 * p.gallium_ns / p.draw_ns : 0.0,
 		    (unsigned long long)p.draw_calls);
+		if (mesa.draw_profile != NULL) {
+			char prof[320];
+			if (mesa.draw_profile(prof, sizeof(prof)) > 0) {
+				m2m_log('I', "PERF", "perf:    inside a draw: %s\n", prof);
+			}
+		}
 	}
 	/* and what the window was made of (rw_labels_merge), top five by draws */
 	{
