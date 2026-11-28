@@ -54,6 +54,15 @@ if [ ! -d mesa-$VERSION ]; then
 	cp -r "$G/mesa/redwood-drm" mesa-$VERSION/src/redwood-drm
 	cp -r "$G/mesa/air" mesa-$VERSION/src/compiler/air
 fi
+# The shader caches (air2nir and panfrost's disk cache) are keyed by what COMPILES shaders, not by when this was
+# built: Mesa's version, its patches, and the AIR translator's sources (air_metal.c, the Metal runtime's half, is left
+# out). A Metal-runtime-only change then keeps the phone's compiled shaders (a cold cache cost one boot 111 s of
+# compiling, 2026-11-28). Bump AIR_CACHE_EPOCH by hand when air_metal.c changes what a shader compiles to.
+AIR_CACHE_EPOCH=1
+CID=$( { echo "$VERSION $AIR_CACHE_EPOCH"; cat "$G"/mesa/*.patch; for f in "$G"/mesa/air/*.c "$G"/mesa/air/*.h; do
+	case "$f" in */air_metal.c|*/air_metal.h|*/air_metal_test.c) ;; *) cat "$f";; esac; done; } | shasum -a 1 | cut -c1-16)
+printf '#define REDWOOD_COMPILER_ID "redwood-%s"\n' "$CID" > mesa-$VERSION/include/redwood_compiler_id.h
+echo "build.sh: shader cache key redwood-$CID"
 if [ ! -x venv/bin/python3 ]; then
 	python3 -m venv venv
 	venv/bin/pip -q install mako pyyaml packaging meson ninja

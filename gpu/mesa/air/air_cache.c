@@ -17,6 +17,7 @@
  * Entries are plain files under MESA_SHADER_CACHE_DIR/air2nir-<build> (/private/var/tmp/sweet-mesa-cache
  * on the phone; see store_get). AIR_NIR_CACHE=0 turns it off.
  */
+#include "redwood_compiler_id.h"
 #include "air_private.h"
 
 #include <stdlib.h>
@@ -92,7 +93,7 @@ get_dir(void)
          /* this build's tag: a new driver build starts a new cache and removes the old ones */
          unsigned char h[20];
          char tag[17];
-         static const char id[] = "air2nir " __DATE__ " " __TIME__;
+         static const char id[] = "air2nir " REDWOOD_COMPILER_ID;   /* build.sh: the compiler's sources, not the time */
          _mesa_sha1_compute(id, sizeof(id), h);
          for (unsigned k = 0; k < 8; k++)
             snprintf(tag + 2 * k, 3, "%02x", h[k]);
