@@ -228,8 +228,18 @@ struct device {
 };
 
 static struct device devices[] = {
+#if defined(SWEET_IOS26)
+	/*
+	 * ios-sweet, iOS 26: no speaker input. iOS 26's VirtualAudio treats a Speaker input as the amplifiers' telemetry
+	 * and refuses the route ("Speaker is in device topology, but telemetry stream usage is off", RoutingManager:
+	 * "Routing is not supported"; ssh3 log 2026-11-28), so nothing played.
+	 */
+	{ .object = OBJECT_SPEAKER, .uid = CFSTR("Speaker"), .output = OBJECT_SPEAKER_OUTPUT,
+	  .output_channels = HAKIOS_AUDIO_CHANNELS },
+#else
 	{ .object = OBJECT_SPEAKER, .uid = CFSTR("Speaker"), .output = OBJECT_SPEAKER_OUTPUT, .input = OBJECT_SPEAKER_INPUT,
 	  .output_channels = HAKIOS_AUDIO_CHANNELS, .input_channels = 2 },
+#endif
 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
 	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1 },
 	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = 1 },

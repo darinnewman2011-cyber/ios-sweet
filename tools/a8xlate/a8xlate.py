@@ -197,6 +197,7 @@ def dsc_code_ranges(main):
     """Code sections of every image in a dyld shared cache (iOS 15+ layout with subcache files)."""
     files = dsc_files(main)
     amap = []                                               # (address, size, file, file_offset)
+    xmaps = []                                              # executable mappings (file, file_offset, size)
     for f in files:
         with open(f, "rb") as fh:
             h = fh.read(0x200)
@@ -209,6 +210,8 @@ def dsc_code_ranges(main):
         for k in range(mcnt):
             addr, size, foff, maxp, initp = struct.unpack_from("<QQQII", m, 32 * k)
             amap.append((addr, size, f, foff))
+            if initp & 4:
+                xmaps.append((f, foff, size))
 
     def a2f(a):
         for addr, size, f, foff in amap:
@@ -241,6 +244,12 @@ def dsc_code_ranges(main):
             sf, sfo = a2f(saddr)
             if sf is not None:
                 ranges.append((sf, sfo, size, "%s %s" % (name, lab)))
+    # iOS 26: the stub islands (__TEXT_STUBS) live in their own subcache files that hold no image; every
+    # cross-image call goes through them (ADRP/ADD/LDR/BRAA x16,x17), so they must be translated as well
+    have = set(r[0] for r in ranges)
+    for f, foff, size in xmaps:
+        if f not in have and size:
+            ranges.append((f, foff, size & ~3, "%s TEXT_STUBS" % os.path.basename(f)))
     return ranges
 
 

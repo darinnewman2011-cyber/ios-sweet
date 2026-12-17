@@ -55,10 +55,12 @@ R=$work/root
 copy() {
 	echo "copying $1 -> ${2#"$R"}"
 	sudo mkdir -p "$2"
+	# old iOS images (13) hold a leftover of HFS+'s own hard-link folder; HFS+ refuses to create it and rsync fails
+	local skip=(--exclude='/.HFS+ Private Directory Data*')
 	if [[ $minimal == 1 ]]; then
-		sudo rsync -aH --numeric-ids --filter="merge $here/ios-minimal.filter" "$1/" "$2/"
+		sudo rsync -aH --numeric-ids "${skip[@]}" --filter="merge $here/ios-minimal.filter" "$1/" "$2/"
 	else
-		sudo rsync -aH --numeric-ids "$1/" "$2/"
+		sudo rsync -aH --numeric-ids "${skip[@]}" "$1/" "$2/"
 	fi
 }
 copy "$work/os" "$R"
@@ -103,7 +105,7 @@ if [[ $tweaks == 1 ]]; then
 fi
 if [[ $translate == 1 ]]; then
 	echo "translating arm64e code in place (a8xlate)"
-	sudo python3 "$here/a8xlate/a8xlate.py" inplace "$R" --cache "$HOME/.a8xlate-cache"
+	sudo python3 "$here/a8xlate/a8xlate.py" inplace "$R" --cache "$HOME/.a8xlate-cache" --jobs "$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo 6)"
 	# corecrypto's FIPS self-test HMACs its own (now rewritten) code and fails; launchd panics on that boot task
 	if [[ -f "$R/usr/libexec/cc_fips_test" && -f "$here/stubs/cc_fips_test_stub" ]]; then
 		sudo mv "$R/usr/libexec/cc_fips_test" "$R/usr/libexec/cc_fips_test.orig"
