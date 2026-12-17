@@ -1,0 +1,19 @@
+--- a/bsd/dev/sweet_a8wlbt.c
++++ b/bsd/dev/sweet_a8wlbt.c
+@@ -2564,6 +2564,16 @@
+ 		return EINVAL;
+ 	}
+ 	switch (type) {
++	case A11_SCAN_REQ:
++	case A11_SCAN_REQ_MULTIPLE:
++		/*
++		 * xnu 1027, iOS 26: wifid sends its scan request as a GET of type 10 (wifi5: g10 x5, then g11 EBUSY until
++		 * it gave up: MobileWiFi scan error, -1 networks). Start the scan and arm SCAN_DONE exactly as for the set.
++		 */
++		scan_req = 1;
++		a11_scan_cursor = 0;
++		a11_scan_wanted = 1;
++		break;
+ 	case A11_DRIVER_VERSION:
+ 	case A11_HARDWARE_VERSION: {
+ 		const char *v = type == A11_DRIVER_VERSION ? "SweetA8 SCSC 1.0 (ios-sweet)" : "Samsung S5E7885 WLBT (Maxwell)";

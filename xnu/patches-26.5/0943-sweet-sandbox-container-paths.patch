@@ -1,0 +1,140 @@
+From 29d5a6b65316dcc79012a5616b04b9fce54bb254 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 11:11:46 -0600
+Subject: [PATCH] 0943 sandbox: record/return container path per pid (ops
+ 0x42/4)
+
+---
+ bsd/kern/sweet_amfi.c | 102 +++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 101 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 7409b04..3be73e4 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -31,6 +31,8 @@
+ #include <sys/mount.h>
+ #include <sys/priv.h>
+ #include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <kern/locks.h>
+ #include <sys/systm.h>
+ #include <sys/ubc_internal.h>
+ #include <sys/vnode.h>
+@@ -284,6 +286,101 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+  * data (container paths, extension tokens) fail with ENOENT. The first
+  * use of each operation number is logged.
+  */
++
++/*
++ * xnu 0943: container paths. Something (containermanagerd/launchd) records a process's container with
++ * sandbox_set_container_path_for_audit_token (op 0x42, args {token *, token size, path *}); the process then asks with
++ * sandbox_container_path_for_pid (op 4, args {pid, 0, buf *, size, 0}). iOS 26 _container_init aborts when op 4 fails.
++ * Kept in a small table keyed by pid (+ start time, so a reused pid doesn't inherit a path).
++ */
++#define SWEET_CTR_MAX 128
++static struct {
++	pid_t pid;
++	uint64_t start;
++	char path[256];
++} sweet_ctr[SWEET_CTR_MAX];
++static LCK_GRP_DECLARE(sweet_ctr_grp, "sweet_ctr");
++static LCK_MTX_DECLARE(sweet_ctr_lock, &sweet_ctr_grp);
++
++static uint64_t
++sweet_proc_start(pid_t pid)
++{
++	proc_t p = proc_find(pid);
++	uint64_t t = 0;
++	if (p != PROC_NULL) {
++		t = (uint64_t)p->p_start.tv_sec << 20 | (uint64_t)p->p_start.tv_usec;
++		proc_rele(p);
++	}
++	return t;
++}
++
++static int
++sweet_ctr_set(user_addr_t arg)
++{
++	extern void sweet_logf(const char *fmt, ...);
++	uint64_t a[3] = { 0 };
++	uint32_t tok[8] = { 0 };
++	char path[256];
++	size_t done = 0;
++	if (copyin(arg, a, sizeof(a)) || a[1] < sizeof(tok) || copyin((user_addr_t)a[0], tok, sizeof(tok)) ||
++	    copyinstr((user_addr_t)a[2], path, sizeof(path), &done)) {
++		return EINVAL;
++	}
++	pid_t pid = (pid_t)tok[5];
++	uint64_t start = sweet_proc_start(pid);
++	lck_mtx_lock(&sweet_ctr_lock);
++	int slot = -1;
++	for (int i = 0; i < SWEET_CTR_MAX; i++) {
++		if (sweet_ctr[i].pid == pid || (slot < 0 && sweet_ctr[i].pid == 0)) {
++			slot = i;
++			if (sweet_ctr[i].pid == pid) {
++				break;
++			}
++		}
++	}
++	if (slot < 0) {
++		slot = (int)(start % SWEET_CTR_MAX);
++	}
++	sweet_ctr[slot].pid = pid;
++	sweet_ctr[slot].start = start;
++	strlcpy(sweet_ctr[slot].path, path, sizeof(sweet_ctr[slot].path));
++	lck_mtx_unlock(&sweet_ctr_lock);
++	sweet_logf("SWEET SBX: container of pid %d = %s\n", pid, path);
++	return 0;
++}
++
++static int
++sweet_ctr_get(user_addr_t arg)
++{
++	extern void sweet_logf(const char *fmt, ...);
++	uint64_t a[5] = { 0 };
++	char path[256];
++	if (copyin(arg, a, sizeof(a))) {
++		return EINVAL;
++	}
++	pid_t pid = (pid_t)a[0];
++	uint64_t start = sweet_proc_start(pid);
++	path[0] = 0;
++	lck_mtx_lock(&sweet_ctr_lock);
++	for (int i = 0; i < SWEET_CTR_MAX; i++) {
++		if (sweet_ctr[i].pid == pid && sweet_ctr[i].start == start) {
++			strlcpy(path, sweet_ctr[i].path, sizeof(path));
++			break;
++		}
++	}
++	lck_mtx_unlock(&sweet_ctr_lock);
++	if (path[0] == 0) {
++		{ static int sweet_ctr_none_n; if (sweet_ctr_none_n++ < 30) { sweet_logf("SWEET SBX: container path asked for pid %d: none recorded\n", pid); } }   /* daemons with no container ask often: first 30 only */
++		return ENOENT;
++	}
++	size_t len = strlen(path) + 1;
++	if (a[2] == 0 || a[3] < len || copyout(path, (user_addr_t)a[2], len)) {
++		return ERANGE;
++	}
++	sweet_logf("SWEET SBX: container path for pid %d -> %s\n", pid, path);
++	return 0;
++}
++
+ static uint64_t sweet_sandbox_seen[2];
+ 
+ static int
+@@ -319,7 +416,10 @@ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		}
+ 	}
+ 	switch (call) {
+-	case 4:         /* container path (audit token / pid) */
++	case 4:         /* container path for pid (xnu 0943) */
++		return arg != USER_ADDR_NULL ? sweet_ctr_get(arg) : EINVAL;
++	case 0x42:      /* set container path for audit token (xnu 0943) */
++		return arg != USER_ADDR_NULL ? sweet_ctr_set(arg) : EINVAL;
+ 	case 5:         /* extension issue */
+ 	case 6:         /* extension consume */
+ 		return ENOENT;
+-- 
+2.50.1 (Apple Git-155)
+

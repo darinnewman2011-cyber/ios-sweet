@@ -1,0 +1,72 @@
+From a698f30d764b7a1a7b49ad5ab3dc366109a3720b Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 14:07:36 -0600
+Subject: [PATCH] 0953 sandbox extension issue/consume answered; IOSurface root
+ diag
+
+---
+ bsd/kern/sweet_amfi.c             | 17 ++++++++++++++---
+ iokit/Kernel/arm/SweetSurface.cpp | 12 ++++++++++++
+ 2 files changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 3e2f5cf..478e5f2 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -421,9 +421,20 @@ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		return arg != USER_ADDR_NULL ? sweet_ctr_get(arg) : EINVAL;
+ 	case 0x42:      /* set container path for audit token (xnu 0943) */
+ 		return arg != USER_ADDR_NULL ? sweet_ctr_set(arg) : EINVAL;
+-	case 5:         /* extension issue */
+-	case 6:         /* extension consume */
+-		return ENOENT;
++	case 5: {       /* extension issue (xnu 0953): args {class*, type, path*, flags, token buf* (0x3ff0), ...} */
++		uint64_t a[7] = { 0 };
++		static uint64_t serial;
++		char tok[64];
++		if (arg == USER_ADDR_NULL || copyin(arg, a, sizeof(a)) || a[4] == 0) {
++			return EINVAL;
++		}
++		snprintf(tok, sizeof(tok), "sweet-ext;%016llx", ++serial);
++		return copyout(tok, (user_addr_t)a[4], strlen(tok) + 1);
++	}
++	case 6: {       /* extension consume (xnu 0953): any token works; handle out @0x18 */
++		int64_t h = 1;
++		return arg != USER_ADDR_NULL ? copyout(&h, arg + 0x18, sizeof(h)) : EINVAL;
++	}
+ 	case 0x43:
+ 		/*
+ 		 * xnu 0141: container expected. iOS 17+ sandbox_get_container_expected() fails (and with it launchd's
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 0d6c13f..10ab6a8 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -401,6 +401,7 @@ IOCoreSurfaceRoot::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
+ 	registerService();
+ 	IOLog("SWEET SURF: IOCoreSurfaceRoot registered\n");
++	{ extern "C" void sweet_logf(const char *fmt, ...); sweet_logf("SWEET SURF: IOCoreSurfaceRoot registered (xnu 0953)\n"); }
+ 	return true;
+ }
+ 
+@@ -451,6 +452,17 @@ sweet_surf_log_once(const char *what, uint32_t n)
+ bool
+ IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {
++	{
++		/* xnu 0953: who opens the surface root (iOS 26 IOSurface says "open failed: 00000000") */
++		extern "C" void sweet_logf(const char *fmt, ...);
++		extern "C" void proc_selfname(char *buf, int size);
++		static int n;
++		if (n++ < 40) {
++			char name[32];
++			proc_selfname(name, sizeof(name));
++			sweet_logf("SWEET SURF: open by %s type %u\n", name, (unsigned)type);
++		}
++	}
+ 	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
+ 		return false;
+ 	}
+-- 
+2.50.1 (Apple Git-155)
+

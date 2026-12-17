@@ -1,0 +1,125 @@
+From 91ffce774d9b04c68643c2828b2674785d789515 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 08:15:08 -0600
+Subject: [PATCH] 0935 debug console stays on with -v
+
+---
+ osfmk/console/serial_console.c | 47 ++++++++++++++++++++++++++++++++++
+ osfmk/console/video_console.c  |  9 +++++++
+ 2 files changed, 56 insertions(+)
+
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 9a0bfc1..05fc284 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -41,6 +41,7 @@
+ #include <vm/vm_map.h>
+ #include <console/video_console.h>
+ #include <console/serial_protos.h>
++#include <pexpert/pexpert.h>
+ #include <kern/startup.h>
+ #include <kern/thread.h>
+ #include <kern/cpu_data.h>
+@@ -285,6 +286,29 @@ extern void sweet_log_append(const char *c, int size);  /* bsd/dev/sweet_ufs.c *
+ int sweet_console_muted;
+ #endif
+ 
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * xnu 0935 (debug builds, Darin wants the boot text): -v or sweetverbose=1 keeps kernel console output on the screen
++ * even after the display goes to graphics mode (which sets disableConsoleOutput), and refreshes the A8's
++ * command-mode panel after each line. Release (Beryllium) boots pass neither and stay quiet.
++ */
++extern void sweet_early_kick(void);
++static int sweet_console_verbose = -1;
++static bool
++sweet_console_forced(void)
++{
++	if (sweet_console_verbose < 0) {
++		int v = 0;
++		bool dash_v = PE_parse_boot_argn("-v", &v, sizeof(v));
++		v = 0;
++		bool sv = PE_parse_boot_argn("sweetverbose", &v, sizeof(v)) && v != 0;
++		sweet_console_verbose = (dash_v || sv) ? 1 : 0;
++	}
++	return sweet_console_verbose == 1;
++}
++#endif
++
+ static inline void
+ _cnputs(char *c, int size, bool poll)
+ {
+@@ -295,16 +319,33 @@ _cnputs(char *c, int size, bool poll)
+ 	}
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (disableConsoleOutput && !sweet_console_forced()) {
++		return;
++	}
++#else
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
++#endif
+ 
+ 	assert(c != NULL);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	bool sweet_nl = false;
++#endif
+ 	while (size-- > 0) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_nl |= (*c == '\n');
++#endif
+ 		_cnputc(*c, poll);
+ 		c++;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (sweet_nl && sweet_console_forced()) {
++		sweet_early_kick();
++	}
++#endif
+ }
+ 
+ /**
+@@ -540,9 +581,15 @@ console_resume()
+ void
+ console_write(char *str, int size)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (disableConsoleOutput && !sweet_console_forced()) {
++		return;
++	}
++#else
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
++#endif
+ 
+ 	assert(str != NULL);
+ 
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 648cb70..ecd2ace 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -348,6 +348,15 @@ gc_enable( boolean_t enable )
+ 	uint32_t buffer_rows = 0;
+ 	uint32_t buffer_size = 0;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (enable == FALSE) {
++		int v = 0;
++		/* xnu 0935: debug boots (-v / sweetverbose=1) keep the text console when the display goes graphical */
++		if (PE_parse_boot_argn("-v", &v, sizeof(v)) || (PE_parse_boot_argn("sweetverbose", &v, sizeof(v)) && v)) {
++			return;
++		}
++	}
++#endif
+ 	if (enable == FALSE) {
+ 		// only disable console output if it goes to the graphics console
+ 		if (console_is_serial() == FALSE) {
+-- 
+2.50.1 (Apple Git-155)
+

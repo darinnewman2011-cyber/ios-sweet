@@ -1,0 +1,114 @@
+From e23aac99486f0f7608637c90dae0312feb7361ca Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 10:02:06 -0600
+Subject: [PATCH] 0940 boot patcher: raw block write while root is read-only
+
+---
+ bsd/kern/sweet_patch.c | 73 ++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 67 insertions(+), 6 deletions(-)
+
+diff --git a/bsd/kern/sweet_patch.c b/bsd/kern/sweet_patch.c
+index 577c42e..1c55454 100644
+--- a/bsd/kern/sweet_patch.c
++++ b/bsd/kern/sweet_patch.c
+@@ -17,16 +17,71 @@
+ #include <kern/kalloc.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
++#include <sys/buf.h>
++#include <sys/ubc.h>
++#include <sys/mount_internal.h>
+ 
+ extern void sweet_logf(const char *fmt, ...);
+ void sweet_apply_root_patches(void);
+ 
++
++/*
++ * xnu 0940: before launchd remounts the root read-write the file can't be opened for writing (EROFS). Then write the
++ * checked bytes straight into the root device: VNOP_BLOCKMAP gives the device block of each device-block-sized piece,
++ * which is read, changed and written back (an in-place overwrite: no allocation, no metadata change), and the file's
++ * cached pages are dropped.
++ */
++static int
++sweet_patch_raw(vnode_t vp, uint64_t off, uint32_t len, const uint8_t *new, vfs_context_t ctx)
++{
++	mount_t mp = vnode_mount(vp);
++	vnode_t devvp = mp ? mp->mnt_devvp : NULLVP;
++	uint32_t bsize = mp ? vfs_devblocksize(mp) : 0;
++	if (devvp == NULLVP || bsize == 0 || bsize > 65536) {
++		return ENXIO;
++	}
++	uint32_t done = 0;
++	while (done < len) {
++		uint64_t pos = off + done;
++		uint64_t base = pos - (pos % bsize);
++		uint32_t in = (uint32_t)(pos - base);
++		uint32_t n = MIN(len - done, bsize - in);
++		daddr64_t bpn = -1;
++		size_t run = 0;
++		int err = VNOP_BLOCKMAP(vp, (off_t)base, bsize, &bpn, &run, NULL, VNODE_READ, ctx);
++		if (err || bpn < 0) {
++			return err ? err : EIO;
++		}
++		buf_t bp = NULL;
++		err = (int)buf_bread(devvp, bpn, (int)bsize, NOCRED, &bp);
++		if (err) {
++			if (bp) {
++				buf_brelse(bp);
++			}
++			return err;
++		}
++		memcpy((uint8_t *)buf_dataptr(bp) + in, new + done, n);
++		err = (int)buf_bwrite(bp);
++		if (err) {
++			return err;
++		}
++		done += n;
++	}
++	(void)ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_INVALIDATE | UBC_SYNC);
++	return 0;
++}
++
+ static int
+ sweet_patch_one(const char *path, uint64_t off, uint32_t len, const uint8_t *old, const uint8_t *new)
+ {
+ 	vfs_context_t ctx = vfs_context_kernel();
+ 	vnode_t vp = NULLVP;
+-	int err = vnode_open(path, FREAD | FWRITE | O_NOFOLLOW, 0, 0, &vp, ctx);
++	int oflags = FREAD | FWRITE;
++	int err = vnode_open(path, oflags | O_NOFOLLOW, 0, 0, &vp, ctx);
++	if (err == EROFS) {
++		oflags = FREAD;
++		err = vnode_open(path, oflags | O_NOFOLLOW, 0, 0, &vp, ctx);
++	}
+ 	if (err) {
+ 		sweet_logf("SWEET PATCH: %s: open failed %d\n", path, err);
+ 		return err;
+@@ -46,13 +101,19 @@ sweet_patch_one(const char *path, uint64_t off, uint32_t len, const uint8_t *old
+ 		sweet_logf("SWEET PATCH: %s @0x%llx (%u bytes): original bytes differ, NOT patched\n", path, off, len);
+ 		err = EINVAL;
+ 	} else {
+-		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)new, (int)len, (off_t)off, UIO_SYSSPACE,
+-		    IO_NOCACHE | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+-		(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
+-		sweet_logf("SWEET PATCH: %s @0x%llx (%u bytes): %s (%d)\n", path, off, len, err ? "WRITE FAILED" : "applied", err);
++		const char *how = "applied";
++		if (oflags & FWRITE) {
++			err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)new, (int)len, (off_t)off, UIO_SYSSPACE,
++			    IO_NOCACHE | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++			(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
++		} else {
++			err = sweet_patch_raw(vp, off, len, new, ctx);
++			how = "applied (raw, root read-only)";
++		}
++		sweet_logf("SWEET PATCH: %s @0x%llx (%u bytes): %s (%d)\n", path, off, len, err ? "WRITE FAILED" : how, err);
+ 	}
+ 	kfree_data(cur, len);
+-	vnode_close(vp, FREAD | FWRITE, ctx);
++	vnode_close(vp, oflags, ctx);
+ 	return err;
+ }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

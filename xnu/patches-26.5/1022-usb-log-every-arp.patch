@@ -1,0 +1,16 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -888,6 +888,13 @@
+ 					    (f[12] == 0x08 && f[13] == 0x06) ? " ARP" : "",
+ 					    f[26], f[27], f[28], f[29], f[30], f[31], f[32], f[33]);
+ 				}
++				/* xnu 1022: every ARP frame in (first 300): which IPs the Mac really asks for */
++				static unsigned arp_said;
++				if (f[12] == 0x08 && f[13] == 0x06 && arp_said++ < 300) {
++					printf("SWEET USB: rxARP #%u len %u op %u smac %02x:%02x sender %u.%u.%u.%u target %u.%u.%u.%u dst %02x:%02x:%02x:%02x:%02x:%02x\n",
++					    arp_said, len, f[21], f[26], f[27], f[28], f[29], f[30], f[31], f[38], f[39], f[40], f[41],
++					    f[0], f[1], f[2], f[3], f[4], f[5]);
++				}
+ 				if (rx_said++ < 40) {
+ 					if (f[12] == 0x08 && f[13] == 0x06) {
+ 						printf("SWEET USB: rx ARP op %u sender %u.%u.%u.%u target %u.%u.%u.%u\n", f[21],

@@ -1,0 +1,28 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index daaf603..f8ba994 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -279,6 +279,23 @@ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ 		entry = SWEET_SMP_TRAMPOLINE_PA;
+ 	}
+ #endif
++	/*
++	 * xnu 0999: one CPU_ON per core. The A73s wake with caches off and their cluster powering up, so they report in
++	 * later than the A53s; xnu then asks for the same core again, and a second CPU_ON while the first start is still
++	 * running restarted it mid-way (r26-test8a: "cpu=6 CPU_ON" twice, then a PC-0 exception and cpu_common.c:634).
++	 * A repeat request only waits (up to 2 s) for the core already on its way.
++	 */
++	static uint32_t cpu_on_sent;            /* bit per logical CPU */
++	uint32_t bit = 1u << (getCPUNumber() & 31);
++	if (__atomic_fetch_or(&cpu_on_sent, bit, __ATOMIC_ACQ_REL) & bit) {
++		sweet_logf("SWEET CPU: cpu=%u start asked again: CPU_ON already sent, waiting for it\n", getCPUNumber());
++		for (int i = 0; i < 2000 && getCPUState() != kIOCPUStateRunning; i++) {
++			IODelay(1000);
++		}
++		sweet_logf("SWEET CPU: cpu=%u %s\n", getCPUNumber(),
++		    getCPUState() == kIOCPUStateRunning ? "arrived" : "still not running after 2 s");
++		return KERN_SUCCESS;
++	}
+ 	sweet_logf("SWEET CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\n",
+ 	    getCPUNumber(), cpu->phys_id, (uint64_t)entry, getCPUNumber());
+ 	/*

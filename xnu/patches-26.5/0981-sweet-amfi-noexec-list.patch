@@ -1,0 +1,62 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -473,9 +473,58 @@
+ 		return 0;
+ 	}
+ }
++
++/*
++ * xnu26 0981: boot-arg sweetnoexec=NAME,NAME,... refuses to exec programs with exactly these executable names (EPERM).
++ * For on-device extensions that only crash-loop here and burn CPU (iOS 26 speech synthesis: MauiAUSP, KonaSynthesizer,
++ * MacinTalkAUSP, SiriAUSP), without editing the root; leaving the boot-arg out undoes it.
++ */
++static char sweet_noexec[256];
++static int sweet_noexec_state;          /* 0 unread, 1 none, 2 list */
++static uint32_t sweet_noexec_logged;    /* one log line per list entry */
+ 
++static int
++sweet_amfi_vnode_check_exec(__unused kauth_cred_t cred, struct vnode *vp, __unused struct vnode *scriptvp,
++    __unused struct label *vnodelabel, __unused struct label *scriptlabel, __unused struct label *execlabel,
++    __unused struct componentname *cnp, __unused u_int *csflags, __unused void *macpolicyattr,
++    __unused size_t macpolicyattrlen)
++{
++	if (sweet_noexec_state == 0) {
++		sweet_noexec_state = PE_parse_boot_argn("sweetnoexec", sweet_noexec, sizeof(sweet_noexec)) &&
++		    sweet_noexec[0] ? 2 : 1;
++	}
++	if (sweet_noexec_state != 2 || vp == NULL) {
++		return 0;
++	}
++	const char *name = vnode_getname(vp);
++	if (name == NULL) {
++		return 0;
++	}
++	size_t len = strlen(name);
++	int deny = 0;
++	unsigned idx = 0;
++	for (const char *s = sweet_noexec; *s; idx++) {
++		const char *e = s;
++		while (*e && *e != ',') {
++			e++;
++		}
++		if ((size_t)(e - s) == len && strncmp(s, name, len) == 0) {
++			deny = 1;
++			if (idx < 32 && !(sweet_noexec_logged & (1u << idx))) {
++				sweet_noexec_logged |= 1u << idx;
++				printf("SWEET AMFI: not running %s (sweetnoexec)\n", name);
++			}
++			break;
++		}
++		s = *e ? e + 1 : e;
++	}
++	vnode_putname(name);
++	return deny ? EPERM : 0;
++}
++
+ static const struct mac_policy_ops sweet_amfi_mac_ops = {
+ 	.mpo_vnode_check_signature = sweet_amfi_vnode_check_signature,
++	.mpo_vnode_check_exec = sweet_amfi_vnode_check_exec,
+ };
+ 
+ /*

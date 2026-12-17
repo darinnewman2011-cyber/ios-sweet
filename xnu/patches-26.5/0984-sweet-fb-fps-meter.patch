@@ -1,0 +1,51 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -592,6 +592,31 @@
+ 
+ static uint32_t sweet_fb_swaps_logged;
+ static uint64_t sweet_fb_swap_count;
++/* xnu26 0984: frame-rate meter -- every second with frames, iOS frames (swaps) and panel updates (presents) in that window */
++static uint64_t sweet_fb_present_count, sweet_fb_meter_at, sweet_fb_meter_swaps, sweet_fb_meter_presents;
++
++static void
++sweet_fb_meter(void)
++{
++	uint64_t now = mach_absolute_time(), ten = 0;
++	nanoseconds_to_absolutetime(1ULL * NSEC_PER_SEC, &ten);   /* 1 s windows: a tour animation lasts ~1-2 s */
++	if (sweet_fb_meter_at == 0) {
++		sweet_fb_meter_at = now;
++		return;
++	}
++	if (now - sweet_fb_meter_at < ten) {
++		return;
++	}
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(now - sweet_fb_meter_at, &ns);
++	uint64_t sw = sweet_fb_swap_count - sweet_fb_meter_swaps, pr = sweet_fb_present_count - sweet_fb_meter_presents;
++	uint64_t ms = ns / 1000000 ? ns / 1000000 : 1;
++	printf("SWEET FPS: %llu frames, %llu panel updates in %llu ms (%llu.%llu fps iOS, %llu.%llu fps panel)\n",
++	    sw, pr, ms, sw * 1000 / ms, (sw * 10000 / ms) % 10, pr * 1000 / ms, (pr * 10000 / ms) % 10);
++	sweet_fb_meter_at = now;
++	sweet_fb_meter_swaps = sweet_fb_swap_count;
++	sweet_fb_meter_presents = sweet_fb_present_count;
++}
+ static uint64_t sweet_fb_gpu_shown __attribute__((unused));    /* frames the GPU put on the panel itself */
+ 
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
+@@ -609,6 +634,7 @@
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
+ 	++sweet_fb_swap_count;
++	sweet_fb_meter();
+ 	/* xnu 0966: r26-gl6 had iOS present ("console text hidden after 3 swaps") yet no layer ever reached the
+ 	 * panel and no "N swaps" line came in an hour: show the first 24 swap records whole (swap id, layer mask,
+ 	 * the four surface ids) and then every 10th, so empty swaps can be told from refused surfaces. */
+@@ -628,6 +654,7 @@
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
++	++sweet_fb_present_count;
+ 	uint32_t mask = get32(rec, 0x104);
+ 
+ 

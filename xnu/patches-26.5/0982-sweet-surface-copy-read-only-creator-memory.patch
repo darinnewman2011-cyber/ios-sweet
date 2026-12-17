@@ -1,0 +1,58 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -770,6 +770,8 @@
+ 	ret = sweet_surface_layout(s, props);
+ 	OSNumber *wrap_at = OSDynamicCast(OSNumber, props->getObject("IOSurfaceAddress"));
+ 	IOMemoryDescriptor *creators = NULL;
++	IOMemoryDescriptor *copy_from = NULL;  /* 0982: read-only creator memory, copied into fresh memory */
++	uint64_t copy_length = 0;
+ 	if (ret == kIOReturnSuccess && wrap_at != NULL) {
+ 		/*
+ 		 * (A8, run 55) IOSurfaceAddress: a surface around the creator's own memory. The home screen's
+@@ -811,6 +813,19 @@
+ 			s->allocSize = (uint32_t)length;
+ 			s->wrapReadOnly = read_only;
+ 		}
++		/*
++		 * xnu26 0982: read-only creator memory (an image mapped from a file) is not wrapped any more but copied
++		 * into fresh writable memory: CoreGraphics in SpringBoard writes into such surfaces (CGImageTextureData,
++		 * the unlock animation), and every write into the read-only wrap was a SIGBUS (protection failure at
++		 * the first page) that restarted SpringBoard back to the lock screen. The creator does not write its
++		 * read-only pages, so a copy shows the same pixels.
++		 */
++		if (creators != NULL && read_only) {
++			copy_from = creators;
++			copy_length = length;
++			creators = NULL;
++			s->wrapReadOnly = false;
++		}
+ 		if (sweet_surface_creates_logged < 64 || creators == NULL) {
+ 			IOLog("SWEET SURF: create: IOSurfaceAddress %#llx, %u bytes: %s\n", (unsigned long long)at,
+ 			    s->allocSize, creators != NULL ? "the creator's memory" : "not wrapped, fresh memory");
+@@ -835,6 +850,13 @@
+ 			ret = kIOReturnNoMemory;
+ 		} else {
+ 			bzero(mem->getBytesNoCopy(), s->allocSize);
++			if (copy_from != NULL) {
++				IOByteCount got = copy_from->readBytes(0, mem->getBytesNoCopy(), (copy_length < (uint64_t)s->allocSize ? copy_length : (uint64_t)s->allocSize));
++				if (sweet_surface_creates_logged < 64) {
++					IOLog("SWEET SURF: create: read-only creator memory copied (%llu of %llu bytes)\n",
++					    (unsigned long long)got, (unsigned long long)copy_length);
++				}
++			}
+ 			s->memory = mem;
+ 			s->mapCache = kIOMapDefaultCache;
+ 			if (!sweet_surface_publish(s)) {
+@@ -842,6 +864,11 @@
+ 			}
+ 		}
+ 	}
++	if (copy_from != NULL) {
++		copy_from->complete();
++		copy_from->release();
++		copy_from = NULL;
++	}
+ 	if (ret != kIOReturnSuccess || sweet_surface_creates_logged < 64) {
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));

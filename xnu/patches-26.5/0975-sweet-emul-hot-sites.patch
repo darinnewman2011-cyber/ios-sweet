@@ -1,0 +1,83 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1296,14 +1296,71 @@
+ 	default: return ((old & mask) < (rs & mask) ? old : rs) & mask;         /* UMIN */
+ 	}
+ }
++
++/*
++ * xnu 0975: where the emulated instructions are. A small table of user PCs (the shared cache has one slide for every
++ * process, so one PC is one site everywhere) counts each emulation; every 2^20 emulations of a kind the 24 hottest
++ * sites are printed ("SWEET HOT") with the instruction word, and the table starts over. The sites tell which library
++ * functions to rewrite ahead of time (a8xlate) so they stop trapping: iOS 26 spent 86% of the CPU in the kernel
++ * emulating LSE atomics and PAC on r26-m14.
++ */
++#define SE_HOT 2048
++static struct { uint64_t pc; uint32_t n; uint32_t w; } se_hot[SE_HOT];
+ 
+ static void
++se_hot_note(uint64_t pc, uint32_t w)
++{
++	unsigned h = (unsigned)(((pc >> 2) * 0x9E3779B97F4A7C15ull) >> 53) & (SE_HOT - 1);
++	for (unsigned i = 0; i < 16; i++) {
++		unsigned j = (h + i) & (SE_HOT - 1);
++		uint64_t cur = __atomic_load_n(&se_hot[j].pc, __ATOMIC_RELAXED);
++		if (cur == 0) {
++			uint64_t zero = 0;
++			if (!__atomic_compare_exchange_n(&se_hot[j].pc, &zero, pc, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++				cur = zero;
++			} else {
++				se_hot[j].w = w;
++				cur = pc;
++			}
++		}
++		if (cur == pc) {
++			__atomic_add_fetch(&se_hot[j].n, 1, __ATOMIC_RELAXED);
++			return;
++		}
++	}
++}
++
++static void
++se_hot_report(void)
++{
++	static uint32_t taken[SE_HOT / 32];
++	bzero(taken, sizeof(taken));
++	for (unsigned r = 0; r < 24; r++) {
++		unsigned best = SE_HOT;
++		uint32_t bn = 0;
++		for (unsigned j = 0; j < SE_HOT; j++) {
++			if (!(taken[j / 32] & (1u << (j % 32))) && se_hot[j].n > bn) {
++				bn = se_hot[j].n;
++				best = j;
++			}
++		}
++		if (best == SE_HOT) {
++			break;
++		}
++		taken[best / 32] |= 1u << (best % 32);
++		printf("SWEET HOT: #%u pc 0x%llx n %u w 0x%08x\n", r, se_hot[best].pc, bn, se_hot[best].w);
++	}
++	bzero(se_hot, sizeof(se_hot));
++}
++
++static void
+ se_count(unsigned k)
+ {
+ 	uint64_t n = __atomic_add_fetch(&sweet_emul_n[k], 1, __ATOMIC_RELAXED);
+ 	if ((n & 0xFFFFF) == 0) {
+ 		printf("SWEET EMUL: %llu lse, %llu rcpc, %llu fjcvtzs, %llu pac\n", sweet_emul_n[0], sweet_emul_n[1],
+ 		    sweet_emul_n[2], sweet_emul_n[3]);
++		se_hot_report();
+ 	}
+ }
+ 
+@@ -1725,6 +1782,8 @@
+ 	unsigned rt = w & 31, rn = (w >> 5) & 31, rs = (w >> 16) & 31, sz = w >> 30;
+ 	uint64_t pc = s->pc;
+ 
++	se_hot_note(pc, w);   /* xnu 0975 */
++
+ 	/* ---- PAC fallback */
+ 	if (w == 0xD65F0BFF || w == 0xD65F0FFF) {                       /* RETAA/RETAB */
+ 		s->pc = s->lr; se_count(3); return true;

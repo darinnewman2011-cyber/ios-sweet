@@ -1,0 +1,109 @@
+From 55b4b2f0ad364bedf0e3633d3fb5c181cf610f98 Mon Sep 17 00:00:00 2001
+From: Darin <darin@Darins-MacBook-Pro.local>
+Date: Wed, 25 Nov 2026 06:21:41 -0600
+Subject: [PATCH] 0927 framebuffer screenshots to root
+
+---
+ bsd/dev/sweet_sample.c | 69 +++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 65 insertions(+), 4 deletions(-)
+
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index 1a61cea..70f3871 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -19,6 +19,12 @@
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <pexpert/pexpert.h>
++#include <sys/vnode.h>
++#include <sys/fcntl.h>
++#include <sys/uio.h>
++#include <sys/kauth.h>
++#include <kern/kalloc.h>
++#include <arm/machine_routines.h>
+ 
+ extern task_t proc_task(proc_t);
+ extern int hz;
+@@ -60,6 +66,60 @@ sweet_sample_proc(proc_t p, __unused void *arg)
+ 	return PROC_RETURNED;
+ }
+ 
++
++/*
++ * Screenshot: half-resolution copy of the scan-out buffer (what the panel shows) to
++ * /private/var/tmp/sweetshot-NN-WxH.bgra on the root, written synchronously so it survives the auto-reboot to
++ * TWRP. Pulled with tools/hfs-remote.py, converted with tools/sweetshot.py. Boot-arg sweetshot=0 turns it off.
++ */
++static void
++sweet_screenshot(int n)
++{
++	static vm_offset_t fb;
++	static uint32_t on = 1;
++	static bool parsed;
++	if (!parsed) {
++		parsed = true;
++		PE_parse_boot_argn("sweetshot", &on, sizeof(on));
++	}
++	uint32_t w = (uint32_t)PE_state.video.v_width, h = (uint32_t)PE_state.video.v_height;
++	uint32_t rb = (uint32_t)PE_state.video.v_rowBytes;
++	if (!on || w == 0 || h == 0 || rb < w * 4 || PE_state.video.v_baseAddr == 0) {
++		return;
++	}
++	if (fb == 0) {
++		fb = ml_io_map((vm_offset_t)PE_state.video.v_baseAddr, (vm_size_t)rb * h);
++		if (fb == 0) {
++			return;
++		}
++	}
++	uint32_t ow = w / 2, oh = h / 2;
++	uint32_t *row = kalloc_data(ow * 4, Z_WAITOK);
++	if (row == NULL) {
++		return;
++	}
++	char path[96];
++	snprintf(path, sizeof(path), "/private/var/tmp/sweetshot-%02d-%ux%u.bgra", n, ow, oh);
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int err = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &vp, ctx);
++	if (err == 0) {
++		for (uint32_t y = 0; y < oh && err == 0; y++) {
++			const volatile uint32_t *src = (const volatile uint32_t *)(fb + (vm_offset_t)(2 * y) * rb);
++			for (uint32_t x = 0; x < ow; x++) {
++				row[x] = src[2 * x];
++			}
++			err = vn_rdwr(UIO_WRITE, vp, (caddr_t)row, (int)(ow * 4), (off_t)y * ow * 4, UIO_SYSSPACE,
++			    IO_NOCACHE | IO_UNIT, vfs_context_ucred(ctx), NULL, vfs_context_proc(ctx));
++		}
++		(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
++		vnode_close(vp, FWRITE, ctx);
++	}
++	kfree_data(row, ow * 4);
++	extern void sweet_logf(const char *fmt, ...);
++	sweet_logf("SWEET SHOT: %s err %d\n", path, err);
++}
++
+ static void
+ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -67,13 +127,14 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 	if (!PE_parse_boot_argn("sweetsample", sweet_sample_names, sizeof(sweet_sample_names))) {
+ 		strlcpy(sweet_sample_names, "usermanagerd", sizeof(sweet_sample_names));
+ 	}
+-	if (sweet_sample_names[0] == '-') {
+-		return;
+-	}
++	bool sample = sweet_sample_names[0] != '-';
+ 	(void)tsleep(&chan, PZERO, "sweetsmp", 25 * hz);
+ 	for (int i = 0; i < 40; i++) {
+ 		{ extern void sweet_logf(const char *fmt, ...); sweet_logf("SMP --- sample %d\n", i); }
+-		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
++		sweet_screenshot(i);
++		if (sample) {
++			proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
++		}
+ 		(void)tsleep(&chan, PZERO, "sweetsmp", 30 * hz);
+ 	}
+ }
+-- 
+2.50.1 (Apple Git-155)
+

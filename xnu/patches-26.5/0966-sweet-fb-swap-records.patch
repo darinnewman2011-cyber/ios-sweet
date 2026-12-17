@@ -1,0 +1,19 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-11-25 23:57:04
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-11-25 23:57:04
+@@ -386,8 +386,14 @@
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
+-	if ((++sweet_fb_swap_count % 1000) == 0) {
+-		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
++	++sweet_fb_swap_count;
++	/* xnu 0966: r26-gl6 had iOS present ("console text hidden after 3 swaps") yet no layer ever reached the
++	 * panel and no "N swaps" line came in an hour: show the first 24 swap records whole (swap id, layer mask,
++	 * the four surface ids) and then every 10th, so empty swaps can be told from refused surfaces. */
++	if (sweet_fb_swap_count <= 24 || (sweet_fb_swap_count % 10) == 0) {
++		IOLog("SWEET FB: swap #%llu id %u mask 0x%x surfaces %u %u %u %u flags 0x%x 0x%x\n", sweet_fb_swap_count,
++		    get32(rec, 0x50), get32(rec, 0x104), get32(rec, 0x54), get32(rec, 0x58), get32(rec, 0x5c), get32(rec, 0x60),
++		    get32(rec, 0x0), get32(rec, 0x4));
+ 	}
+ 	if (sweet_fb_quiet_after && !sweet_console_muted && sweet_fb_swap_count >= sweet_fb_quiet_after) {
+ 		/* Not PE_initialize_console(kPEDisableScreen): its console switch

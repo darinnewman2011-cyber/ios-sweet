@@ -1,0 +1,42 @@
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -296,6 +296,39 @@
+ 		    getCPUState() == kIOCPUStateRunning ? "arrived" : "still not running after 2 s");
+ 		return KERN_SUCCESS;
+ 	}
++	/*
++	 * xnu 1013: one core at a time. cpu6 (first A73, MPIDR 0x0) got rc 0 yet never reached initCPU in three boots on
++	 * 2026-11-28, each time with cpu7's CPU_ON sent right behind it into the same, still powering, A73 cluster. So
++	 * before this CPU_ON, wait (up to 1.5 s) for the PREVIOUS core to check in -- its startCPU has returned, so nothing
++	 * it may need is held here. If it never checks in its start is dead: one more CPU_ON for it is safe (0999's double
++	 * start hit a core that was still coming up), then wait again.
++	 */
++	static SweetCPU *prev_cpu;
++	static uint64_t prev_mpidr, prev_entry;
++	if (prev_cpu != NULL) {
++		for (int attempt = 0; attempt < 2; attempt++) {
++			int ms = 0;
++			for (; ms < 1500 && __atomic_load_n(&prev_cpu->initialized, __ATOMIC_ACQUIRE) == 0; ms++) {
++				IODelay(1000);
++			}
++			if (__atomic_load_n(&prev_cpu->initialized, __ATOMIC_ACQUIRE) != 0) {
++				if (attempt || ms > 100) {
++					sweet_logf("SWEET CPU: cpu=%u checked in after %d ms%s\n", prev_cpu->getCPUNumber(), ms,
++					    attempt ? " (second CPU_ON)" : "");
++				}
++				break;
++			}
++			if (attempt == 0) {
++				CleanPoC_Dcache();
++				__builtin_arm_dsb(DSB_SY);
++				int32_t rc2 = sweet_psci_cpu_on(prev_mpidr, prev_entry, prev_cpu->getCPUNumber());
++				sweet_logf("SWEET CPU: cpu=%u not in after 1.5 s: CPU_ON again, rc=%d\n", prev_cpu->getCPUNumber(), rc2);
++			}
++		}
++	}
++	prev_cpu = this;
++	prev_mpidr = cpu->phys_id;
++	prev_entry = entry;
+ 	sweet_logf("SWEET CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\n",
+ 	    getCPUNumber(), cpu->phys_id, (uint64_t)entry, getCPUNumber());
+ 	/*

@@ -1,0 +1,99 @@
+--- a/bsd/netinet/in_arp.c
++++ b/bsd/netinet/in_arp.c
+@@ -1671,8 +1671,24 @@
+ 	arpstat.received++;
+ 
+ 	/* Do not respond to requests for 0.0.0.0 */
++#if defined(SWEET)
++	/* xnu 1021: why ue0 (the A8's USB Ethernet) never answers ARP requests */
++	bool sweet_dbg = (arpop == ARPOP_REQUEST && strcmp(ifnet_name(ifp), "ue") == 0);
++	static unsigned sweet_dbg_n;
++	if (sweet_dbg && sweet_dbg_n < 40) {
++		sweet_dbg_n++;
++		printf("SWEET ARP: request on %s%d for %u.%u.%u.%u from %u.%u.%u.%u\n", ifp->if_name, ifp->if_unit,
++		    ((const uint8_t *)&target_ip->sin_addr.s_addr)[0], ((const uint8_t *)&target_ip->sin_addr.s_addr)[1],
++		    ((const uint8_t *)&target_ip->sin_addr.s_addr)[2], ((const uint8_t *)&target_ip->sin_addr.s_addr)[3],
++		    ((const uint8_t *)&sender_ip->sin_addr.s_addr)[0], ((const uint8_t *)&sender_ip->sin_addr.s_addr)[1],
++		    ((const uint8_t *)&sender_ip->sin_addr.s_addr)[2], ((const uint8_t *)&sender_ip->sin_addr.s_addr)[3]);
++	}
++#define SWEET_ARP_SAY(what) do { if (sweet_dbg && sweet_dbg_n <= 40) printf("SWEET ARP:   %s (line %d)\n", what, __LINE__); } while (0)
++#else
++#define SWEET_ARP_SAY(what) do { } while (0)
++#endif
+ 	if (target_ip->sin_addr.s_addr == INADDR_ANY && arpop == ARPOP_REQUEST) {
+-		goto done;
++		SWEET_ARP_SAY("goto done"); goto done;
+ 	}
+ 
+ 	if (ifp->if_bridge) {
+@@ -1774,14 +1790,15 @@
+ 	 * IPv4 address to use for the interface, drop the packet.
+ 	 */
+ 	if (!bridged || best_ia == NULL) {
+-		goto done;
++		SWEET_ARP_SAY("goto done"); goto done;
+ 	}
+ 
+ match:
++	SWEET_ARP_SAY("matched an address");
+ 	/* If the packet is from this interface, ignore the packet */
+ 	if (bcmp(CONST_LLADDR(sender_hw), IF_LLADDR(ifp),
+ 	    sender_hw->sdl_alen) == 0) {
+-		goto done;
++		SWEET_ARP_SAY("goto done"); goto done;
+ 	}
+ 
+ 	/* Check for a conflict */
+@@ -2188,7 +2205,7 @@
+ 	}
+ 
+ 	if (arpop != ARPOP_REQUEST) {
+-		goto done;
++		SWEET_ARP_SAY("goto done"); goto done;
+ 	}
+ 
+ 	/* See comments at the beginning of this routine */
+@@ -2217,7 +2234,7 @@
+ 			    ifp->if_bridge == NULL)) {
+ 				RT_REMREF_LOCKED(route);
+ 				RT_UNLOCK(route);
+-				goto done;
++				SWEET_ARP_SAY("goto done"); goto done;
+ 			}
+ 			proxied = *SDL(route->rt_gateway);
+ 			target_hw = &proxied;
+@@ -2228,7 +2245,7 @@
+ 			 * we are done.
+ 			 */
+ 			if (!arp_proxyall) {
+-				goto done;
++				SWEET_ARP_SAY("goto done"); goto done;
+ 			}
+ 
+ 			/*
+@@ -2237,7 +2254,7 @@
+ 			 */
+ 			route = rtalloc1_scoped(__DECONST_SA(target_ip), 0, 0, ifp->if_index);
+ 			if (!route) {
+-				goto done;
++				SWEET_ARP_SAY("goto done"); goto done;
+ 			}
+ 
+ 			/*
+@@ -2247,7 +2264,7 @@
+ 			if (route->rt_ifp == ifp) {
+ 				RT_UNLOCK(route);
+ 				rtfree(route);
+-				goto done;
++				SWEET_ARP_SAY("goto done"); goto done;
+ 			}
+ 		}
+ 		/* Mark use timestamp */
+@@ -2258,6 +2275,7 @@
+ 		RT_UNLOCK(route);
+ 	}
+ 
++	SWEET_ARP_SAY("sending the REPLY");
+ 	dlil_send_arp(ifp, ARPOP_REPLY,
+ 	    target_hw, SA(target_ip),
+ 	    sender_hw, SA(sender_ip), 0);

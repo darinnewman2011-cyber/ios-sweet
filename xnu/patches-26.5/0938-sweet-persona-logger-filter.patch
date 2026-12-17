@@ -1,0 +1,25 @@
+From cbccb9f97bf181a67c8034380ddfa6943d54c737 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 08:49:34 -0600
+Subject: [PATCH] 0938 persona logger: skip successful PIDINFO, 400 entries
+
+---
+ bsd/kern/sys_persona.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/bsd/kern/sys_persona.c b/bsd/kern/sys_persona.c
+index 9121810..291fabf 100644
+--- a/bsd/kern/sys_persona.c
++++ b/bsd/kern/sys_persona.c
+@@ -510,7 +510,7 @@ persona(__unused proc_t p, struct persona_args *pargs, __unused int32_t *retval)
+ 		/* xnu 0936: who allocates / looks up which persona (usermanagerd's personas are missing on iOS 26) */
+ 		extern void sweet_logf(const char *fmt, ...);
+ 		static int sweet_persona_n;
+-		if (sweet_persona_n++ < 120) {
++		if (!(op == PERSONA_OP_PIDINFO && error == 0) && sweet_persona_n++ < 400) {
+ 			uid_t id = (uid_t)-1;
+ 			uint32_t kinfo_id = (uint32_t)-1, kinfo_type = 0;
+ 			if (idp != USER_ADDR_NULL) {
+-- 
+2.50.1 (Apple Git-155)
+

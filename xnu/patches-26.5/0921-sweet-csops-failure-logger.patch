@@ -1,0 +1,53 @@
+From 711847207bba6eebfde64f5a8e58e495e744b737 Mon Sep 17 00:00:00 2001
+From: Darin <darin@Darins-MacBook-Pro.local>
+Date: Wed, 25 Nov 2026 04:10:07 -0600
+Subject: [PATCH] 0921 csops failure logger
+
+---
+ bsd/kern/kern_proc.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+index e010821..b9c049e 100644
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3693,6 +3693,26 @@ csops_copy_token(const void *start, size_t length, user_size_t usize, user_addr_
+ 	return copyout(start, uaddr, length);
+ }
+ 
++#if defined(SWEET)
++static int csops_internal_impl(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user_addr_t uaudittoken);
++static int
++csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user_addr_t uaudittoken)
++{
++	int err = csops_internal_impl(pid, ops, uaddr, usersize, uaudittoken);
++	if (err != 0 && err != ERANGE) {
++		extern void sweet_logf(const char *fmt, ...);
++		static int sweet_csops_n;
++		if (sweet_csops_n++ < 80) {
++			char name[32];
++			proc_selfname(name, sizeof(name));
++			sweet_logf("SWEET CSOPS: %s[%d] op %d target pid %d size %llu err %d\n", name, proc_selfpid(), ops, pid,
++			    (unsigned long long)usersize, err);
++		}
++	}
++	return err;
++}
++#define csops_internal csops_internal_impl
++#endif
+ static int
+ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user_addr_t uaudittoken)
+ {
+@@ -4196,6 +4216,9 @@ out:
+ 	proc_rele(pt);
+ 	return error;
+ }
++#if defined(SWEET)
++#undef csops_internal
++#endif
+ 
+ void
+ proc_iterate(
+-- 
+2.50.1 (Apple Git-155)
+

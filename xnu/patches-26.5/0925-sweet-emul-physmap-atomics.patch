@@ -1,0 +1,96 @@
+From 748694920e7aebb6d01a6cb339fc805b0d5ab182 Mon Sep 17 00:00:00 2001
+From: Darin <darin@Darins-MacBook-Pro.local>
+Date: Wed, 25 Nov 2026 05:40:20 -0600
+Subject: [PATCH] 0925 emulator atomics via physmap alias
+
+---
+ osfmk/arm64/sleh.c | 36 ++++++++++++++++++++----------------
+ 1 file changed, 20 insertions(+), 16 deletions(-)
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index ee1d45e..bd86206 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1253,8 +1253,14 @@ se_sext(uint64_t v, unsigned sz)
+ 
+ /* fault in + make writable (resolves copy-on-write) the naturally aligned operand; 0 = OK */
+ static int
+-se_touch(uint64_t a, unsigned bytes, bool write)
++se_touch(uint64_t a, unsigned bytes, bool write, uint64_t *ka)
+ {
++	/*
++	 * Fault in (and for writes resolve copy-on-write) WITHOUT storing, then hand back the kernel physmap alias of
++	 * the operand: the LDAXR/STLXR loops run there, so a user PTE that is write-protected again (dirty/ref
++	 * tracking) cannot fault in kernel mode. (A copyout write-back raced other threads' lock stores; plain EL1
++	 * stores to the user VA panicked "Kernel data abort" in se_stx.)
++	 */
+ 	uint8_t tmp[16];
+ 	if (bytes > sizeof(tmp) || (a & (bytes - 1))) {
+ 		return EFAULT;
+@@ -1262,18 +1268,16 @@ se_touch(uint64_t a, unsigned bytes, bool write)
+ 	if (copyin((user_addr_t)a, tmp, bytes)) {
+ 		return EFAULT;
+ 	}
+-	if (write) {
+-		/*
+-		 * Resolve copy-on-write / dirty tracking WITHOUT storing: a copyout of the value read above is not
+-		 * atomic and erased other threads' concurrent lock/unlock stores (os_unfair_lock "recursive lock" /
+-		 * "unlock not owned" crashes in iOS 26 launchd on 6 CPUs).
+-		 */
+-		vm_map_offset_t va = vm_map_trunc_page((vm_map_offset_t)a, PAGE_MASK);
+-		if (vm_fault(current_map(), va, VM_PROT_READ | VM_PROT_WRITE, FALSE, VM_KERN_MEMORY_NONE,
+-		    THREAD_UNINT, NULL, 0) != KERN_SUCCESS) {
+-			return EFAULT;
+-		}
++	vm_map_t map = current_map();
++	if (write && vm_fault(map, vm_map_trunc_page((vm_map_offset_t)a, PAGE_MASK), VM_PROT_READ | VM_PROT_WRITE, FALSE,
++	    VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) != KERN_SUCCESS) {
++		return EFAULT;
++	}
++	pmap_paddr_t pa = pmap_find_pa(vm_map_pmap(map), (addr64_t)a);
++	if (pa == 0) {
++		return EFAULT;
+ 	}
++	*ka = (uint64_t)phystokv(pa);
+ 	return 0;
+ }
+ 
+@@ -1386,7 +1390,7 @@ sweet_emulate(arm_saved_state_t *state, uint32_t w)
+ 	if ((w & 0x3FA07C00) == 0x08A07C00) {
+ 		uint64_t a = se_base(state, rn), mask = sz == 3 ? ~0ull : ((1ull << (8u << sz)) - 1);
+ 		uint64_t cmp = se_reg(state, rs) & mask, nv = se_reg(state, rt) & mask, old;
+-		if (se_touch(a, 1u << sz, true)) {
++		if (se_touch(a, 1u << sz, true, &a)) {
+ 			return false;
+ 		}
+ 		for (;;) {
+@@ -1421,7 +1425,7 @@ sweet_emulate(arm_saved_state_t *state, uint32_t w)
+ 		if ((w >> 30) & 1) {                                    /* 64-bit pairs: LDAXP/STLXP */
+ 			uint64_t c0 = se_reg(state, rs), c1 = se_reg(state, rs + 1), n0 = se_reg(state, rt), n1 = se_reg(state, rt + 1);
+ 			uint64_t o0, o1; uint32_t st;
+-			if (se_touch(a, 16, true)) {
++			if (se_touch(a, 16, true, &a)) {
+ 				return false;
+ 			}
+ 			for (;;) {
+@@ -1439,7 +1443,7 @@ sweet_emulate(arm_saved_state_t *state, uint32_t w)
+ 		} else {
+ 			uint64_t cmp = (se_reg(state, rs) & 0xFFFFFFFFull) | se_reg(state, rs + 1) << 32;
+ 			uint64_t nv = (se_reg(state, rt) & 0xFFFFFFFFull) | se_reg(state, rt + 1) << 32, old;
+-			if (se_touch(a, 8, true)) {
++			if (se_touch(a, 8, true, &a)) {
+ 				return false;
+ 			}
+ 			for (;;) {
+@@ -1463,7 +1467,7 @@ sweet_emulate(arm_saved_state_t *state, uint32_t w)
+ 		if (o3 && opc != 0) {
+ 			return false;                                   /* LDAPR is above; nothing else here */
+ 		}
+-		if (se_touch(a, 1u << sz, true)) {
++		if (se_touch(a, 1u << sz, true, &a)) {
+ 			return false;
+ 		}
+ 		do {
+-- 
+2.50.1 (Apple Git-155)
+

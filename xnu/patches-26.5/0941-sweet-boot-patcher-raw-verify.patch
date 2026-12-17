@@ -1,0 +1,46 @@
+From c678a62b806b49f676ec25a400474e108afff5c1 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 10:02:25 -0600
+Subject: [PATCH] 0941 raw patch: verify old bytes in the device block
+
+---
+ bsd/kern/sweet_patch.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/kern/sweet_patch.c b/bsd/kern/sweet_patch.c
+index 1c55454..cacd802 100644
+--- a/bsd/kern/sweet_patch.c
++++ b/bsd/kern/sweet_patch.c
+@@ -32,7 +32,7 @@ void sweet_apply_root_patches(void);
+  * cached pages are dropped.
+  */
+ static int
+-sweet_patch_raw(vnode_t vp, uint64_t off, uint32_t len, const uint8_t *new, vfs_context_t ctx)
++sweet_patch_raw(vnode_t vp, uint64_t off, uint32_t len, const uint8_t *old, const uint8_t *new, vfs_context_t ctx)
+ {
+ 	mount_t mp = vnode_mount(vp);
+ 	vnode_t devvp = mp ? mp->mnt_devvp : NULLVP;
+@@ -60,6 +60,11 @@ sweet_patch_raw(vnode_t vp, uint64_t off, uint32_t len, const uint8_t *new, vfs_
+ 			}
+ 			return err;
+ 		}
++		if (memcmp((uint8_t *)buf_dataptr(bp) + in, old + done, n) != 0) {
++			/* the device block must hold the file's original bytes: a wrong mapping writes nothing */
++			buf_brelse(bp);
++			return EFTYPE;
++		}
+ 		memcpy((uint8_t *)buf_dataptr(bp) + in, new + done, n);
+ 		err = (int)buf_bwrite(bp);
+ 		if (err) {
+@@ -107,7 +112,7 @@ sweet_patch_one(const char *path, uint64_t off, uint32_t len, const uint8_t *old
+ 			    IO_NOCACHE | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+ 			(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
+ 		} else {
+-			err = sweet_patch_raw(vp, off, len, new, ctx);
++			err = sweet_patch_raw(vp, off, len, old, new, ctx);
+ 			how = "applied (raw, root read-only)";
+ 		}
+ 		sweet_logf("SWEET PATCH: %s @0x%llx (%u bytes): %s (%d)\n", path, off, len, err ? "WRITE FAILED" : how, err);
+-- 
+2.50.1 (Apple Git-155)
+

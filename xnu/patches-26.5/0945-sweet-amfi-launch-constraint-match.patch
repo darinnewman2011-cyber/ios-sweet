@@ -1,0 +1,50 @@
+From 8a27e360db600927f1fa4b6f18ac8b7fb4c2cef4 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 12:53:12 -0600
+Subject: [PATCH] 0945 AMFI policy syscall 0x66: launch constraints always
+ match
+
+---
+ bsd/kern/sweet_amfi.c | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index d016d5f..4f0c442 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -548,6 +548,32 @@ sweet_amfi_dyld_syscall(__unused struct proc *p, int call, user_addr_t arg)
+ 	uint64_t flags = SWEET_AMFI_DYLD_ALLOW_ALL;
+ 	int error;
+ 
++	if (call == 0x66) {
++		/*
++		 * xnu 0945: amfi_launch_constraint_matches_process (libxpc lightweight code requirements, iOS 17+).
++		 * args = {audit token[32], constraint *, constraint len (u32 @0x28), error code * (@0x30), 0x404}.
++		 * No code-signing enforcement on the A8: every constraint matches (error code 0 = AICMR_MATCH), which keeps
++		 * libxpc's "matched == (error_code == AICMR_MATCH)" consistent (backboardd aborted on it).
++		 */
++		uint8_t a[0x40];
++		uint32_t zero = 0;
++		static int sweet_lwcr_n;
++		if (arg == USER_ADDR_NULL || copyin(arg, a, sizeof(a))) {
++			return EINVAL;
++		}
++		user_addr_t errp;
++		memcpy(&errp, a + 0x30, sizeof(errp));
++		if (errp != USER_ADDR_NULL && copyout(&zero, errp, sizeof(zero))) {
++			return EFAULT;
++		}
++		if (sweet_lwcr_n++ < 20) {
++			extern void sweet_logf(const char *fmt, ...);
++			char name[32];
++			proc_selfname(name, sizeof(name));
++			sweet_logf("SWEET AMFI: %s: launch constraint check -> match\n", name);
++		}
++		return 0;
++	}
+ 	if (call != SWEET_AMFI_CHECK_DYLD_POLICY) {
+ 		return ENOPOLICY;
+ 	}
+-- 
+2.50.1 (Apple Git-155)
+

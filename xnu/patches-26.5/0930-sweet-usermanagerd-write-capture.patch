@@ -1,0 +1,46 @@
+From c744e2dd445f835e87f584d92ffceb2e0e2b1013 Mon Sep 17 00:00:00 2001
+From: Darin <darin@Darins-MacBook-Pro.local>
+Date: Wed, 25 Nov 2026 06:56:20 -0600
+Subject: [PATCH] 0930 capture usermanagerd stderr/syslog writes
+
+---
+ bsd/dev/arm/systemcalls.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index e54bb11..c517ae2 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -177,6 +177,29 @@ unix_syscall(
+ 	}
+ #endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
+ 
++#if defined(SWEET)
++	/* usermanagerd logs through its own handlers (stderr / syslog): copy what it writes into the console ring */
++	if (proc != NULL && (code == 4 || code == 397 || code == 133 || code == 413) && strncmp(proc->p_comm, "usermanagerd", 12) == 0) {
++		extern void sweet_logf(const char *fmt, ...);
++		static int sweet_umd_n;
++		if (sweet_umd_n++ < 300) {
++			char b[240];
++			uint64_t len = uthread->uu_arg[2];
++			if (len > sizeof(b) - 1) {
++				len = sizeof(b) - 1;
++			}
++			if (copyin((user_addr_t)uthread->uu_arg[1], b, (size_t)len) == 0) {
++				b[len] = 0;
++				for (uint64_t i = 0; i < len; i++) {
++					if (b[i] == '\n' || b[i] == 0) {
++						b[i] = ' ';
++					}
++				}
++				sweet_logf("SWEET UMD: fd %d: %s\n", (int)uthread->uu_arg[0], b);
++			}
++		}
++	}
++#endif
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+-- 
+2.50.1 (Apple Git-155)
+

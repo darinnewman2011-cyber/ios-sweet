@@ -1,0 +1,77 @@
+From 6dfd8c24c9401fe8236af89e7dda0aca1ef4ecb4 Mon Sep 17 00:00:00 2001
+From: Darin <darin@Darins-MacBook-Pro.local>
+Date: Wed, 25 Nov 2026 06:12:47 -0600
+Subject: [PATCH] 0926 sampler: usermanagerd, early, to ring
+
+---
+ bsd/dev/sweet_sample.c | 8 ++++----
+ osfmk/kern/exception.c | 7 ++++---
+ 2 files changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index b40eccd..1a61cea 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -65,16 +65,16 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	static int chan;
+ 	if (!PE_parse_boot_argn("sweetsample", sweet_sample_names, sizeof(sweet_sample_names))) {
+-		strlcpy(sweet_sample_names, "SpringBoard,backboardd", sizeof(sweet_sample_names));
++		strlcpy(sweet_sample_names, "usermanagerd", sizeof(sweet_sample_names));
+ 	}
+ 	if (sweet_sample_names[0] == '-') {
+ 		return;
+ 	}
+-	(void)tsleep(&chan, PZERO, "sweetsmp", 90 * hz);
++	(void)tsleep(&chan, PZERO, "sweetsmp", 25 * hz);
+ 	for (int i = 0; i < 40; i++) {
+-		printf("SMP --- sample %d\n", i);
++		{ extern void sweet_logf(const char *fmt, ...); sweet_logf("SMP --- sample %d\n", i); }
+ 		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
+-		(void)tsleep(&chan, PZERO, "sweetsmp", 120 * hz);
++		(void)tsleep(&chan, PZERO, "sweetsmp", 30 * hz);
+ 	}
+ }
+ 
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 2ef5849..f41ab73 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -83,6 +83,7 @@
+ #include <kern/sched_prim.h>
+ #include <kern/host.h>
+ #include <kern/misc_protos.h>
++extern void sweet_logf(const char *fmt, ...);
+ #include <kern/ux_handler.h>
+ #include <kern/task_ident.h>
+ #include <kern/exception_policy.h>
+@@ -1047,7 +1048,7 @@ sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subc
+ 		}
+ 		fp = frame[0];
+ 	}
+-	printf("%s\n", line);
++	sweet_logf("%s\n", line);
+ 
+ 	/* xnu-12377: the map lock/lookup API changed (vm_map_ilk_lock, vm_map_region_resolve_entry); the
+ 	 * "which mapping holds the faulting address" line is left out of the xnu26 port. */
+@@ -1168,7 +1169,7 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ 		slide = sr->sr_slide;
+ 		vm_shared_region_deallocate(sr);
+ 	}
+-	printf("SMP %s[%d] slide 0x%llx mh 0x%llx\n", name, pid, slide, task->mach_header_vm_address);
++	sweet_logf("SMP %s[%d] slide 0x%llx mh 0x%llx\n", name, pid, slide, task->mach_header_vm_address);
+ 
+ 	task_lock(task);
+ 	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+@@ -1194,7 +1195,7 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ 			}
+ 			fp = frame[0];
+ 		}
+-		printf("%s\n", line);
++		sweet_logf("%s\n", line);
+ 	}
+ 	task_unlock(task);
+ }
+-- 
+2.50.1 (Apple Git-155)
+

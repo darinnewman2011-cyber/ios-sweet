@@ -1,0 +1,14 @@
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -76,6 +76,11 @@
+ 
+ 	t.tv_sec = 30;
+ 	t.tv_nsec = 0;
++#if defined(SWEET_JACKPOTLTE)
++	/* xnu 1007: nothing on the A8 publishes "IORTC" (no RTC driver: the calendar comes from sweettime), so the
++	 * 30 s wait below always ran out -- the ~30 s stall before iOS starts on every boot. Do not wait for it. */
++	t.tv_sec = 0;
++#endif
+ 
+ 	IOService::waitForService(
+ 		IOService::resourceMatching("IORTC"), &t );

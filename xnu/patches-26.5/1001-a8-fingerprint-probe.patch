@@ -1,0 +1,125 @@
+diff --git a/bsd/dev/sweet_a8power.c b/bsd/dev/sweet_a8power.c
+--- a/bsd/dev/sweet_a8power.c
++++ b/bsd/dev/sweet_a8power.c
+@@ -345,6 +345,106 @@
+ 	printf("SWEET A8 POWER: motor: off\n");
+ }
+ 
++
++/*
++ * xnu 1001: the fingerprint sensor, a probe (boot-arg sweetfp=1, once, when the battery service starts).
++ * Egis ET510 on SPI1 (0x13910000, Samsung s3c64xx-type: CH_CFG 0x00, MODE_CFG 0x08, CS_REG 0x0C, STATUS 0x14 with
++ * TX level bits 14:6 and RX level 23:15 for the 256-byte FIFO, TX_DATA 0x18, RX_DATA 0x1C). Pins (TOP 0x139B0000):
++ * gpp6 (+0xE0) 0 SCLK fn 2, 1 CS as a GPIO output, 2 MISO fn 2, 3 MOSI fn 2; gpg3 (+0x180) 2 "check" input,
++ * 3 LDO enable output, 4 reset/sleep output; DRDY gpa0-5 (ALIVE). Clocks: CMU_TOP 0x12060000 +0x2084 gate (bit 21),
++ * +0x187C divider (bits 5:0, 100 MHz normally); CMU_PERI +0x140 user mux (bit 4), +0x2064 PCLK and +0x2068 EXT gates.
++ * The protocol is the stock driver's etspi_type_check: power on, 20 ms, read register 0x00 (0xAA = ready), then
++ * 0xFD/0xFE/0xFF (ET510C: 00 66 00); a read is the 3-byte transfer {0x20, addr, 0}, value in the third byte.
++ * Samsung's SM-A530F kernel (CONFIG_SENSORS_FPRINT_SECURE is NOT set there: the sensor is driven from the normal
++ * world over SPI, not from TrustZone), stock device tree, cmucal-sfr.c; read for facts only. Clocks are enabled
++ * before the SPI block is touched (a gated block raises an SError: r26 test7a). Everything is put back off after.
++ */
++#define FP_SPI_PA       0x13910000u
++#define FP_CMUTOP_PA    0x12060000u
++#define GPP6            0xe0u
++#define GPG3            0x180u
++#define GPIO_DAT        0x4u
++
++static int
++fp_xfer(vm_offset_t spi, const uint8_t *tx, uint8_t *rx, unsigned n)
++{
++	uint32_t g = rd(top, GPP6 + GPIO_DAT);
++	wr(top, GPP6 + GPIO_DAT, g & ~0x2u);             /* CS low */
++	for (unsigned i = 0; i < n; i++) {
++		wr(spi, 0x18, tx[i]);
++	}
++	int t = 0;
++	while (((rd(spi, 0x14) >> 15) & 0x1ffu) < n && t < 2000) {
++		delay(5);
++		t++;
++	}
++	unsigned got = (rd(spi, 0x14) >> 15) & 0x1ffu;
++	for (unsigned i = 0; i < n && i < got; i++) {
++		rx[i] = (uint8_t)rd(spi, 0x1c);
++	}
++	wr(top, GPP6 + GPIO_DAT, g | 0x2u);              /* CS high */
++	return got >= n ? 0 : ETIMEDOUT;
++}
++
++static void
++fp_probe(void)
++{
++	vm_offset_t spi = ml_io_map(FP_SPI_PA, 0x100), cmu = ml_io_map(FP_CMUTOP_PA, 0x4000);
++	if (!spi || !cmu) {
++		printf("SWEET A8 FP: cannot map SPI1/CMU_TOP\n");
++		return;
++	}
++	uint32_t gcon = rd(top, GPG3 + GPIO_CON), gdat = rd(top, GPG3 + GPIO_DAT);
++	uint32_t pcon = rd(top, GPP6 + GPIO_CON);
++	printf("SWEET A8 FP: before: gpg3 con %#x dat %#x (check pin gpg3-2 = %u), gpp6 con %#x\n", gcon, gdat,
++	    (gdat >> 2) & 1u, pcon);
++	/* clocks first */
++	uint32_t div = rd(cmu, 0x187c);
++	wr(cmu, 0x2084, rd(cmu, 0x2084) | (1u << 21) | (1u << 20));
++	wr(peri, 0x140, rd(peri, 0x140) | (1u << 4));
++	wr(peri, 0x2064, rd(peri, 0x2064) | GATE_ON);
++	wr(peri, 0x2068, rd(peri, 0x2068) | GATE_ON);
++	uint32_t nd = (div & 0x3fu) + 1u; nd = nd * 8u > 64u ? 63u : nd * 8u - 1u;
++	wr(cmu, 0x187c, (div & ~0x3fu) | nd);
++	printf("SWEET A8 FP: clocks: mux %#x gate %#x div %#x -> %#x, peri user %#x pclk %#x ext %#x\n",
++	    rd(cmu, 0x1060), rd(cmu, 0x2084), div, rd(cmu, 0x187c), rd(peri, 0x140), rd(peri, 0x2064), rd(peri, 0x2068));
++	/* pins: SPI1 (CS as GPIO high), then LDO on, 10 ms, reset high, 20 ms */
++	wr(top, GPP6 + GPIO_DAT, rd(top, GPP6 + GPIO_DAT) | 0x2u);
++	wr(top, GPP6 + GPIO_CON, (pcon & ~0xffffu) | 0x2212u);
++	wr(top, GPG3 + GPIO_CON, (gcon & ~0xff000u) | 0x11000u);       /* gpg3-3, -4 outputs */
++	wr(top, GPG3 + GPIO_DAT, rd(top, GPG3 + GPIO_DAT) | 0x8u);       /* LDO on */
++	delay(10000);
++	wr(top, GPG3 + GPIO_DAT, rd(top, GPG3 + GPIO_DAT) | 0x10u);      /* out of reset/sleep */
++	delay(20000);
++	/* SPI1: reset, 8-bit, no DMA, mode 0, manual CS register inactive, TX/RX on */
++	printf("SWEET A8 FP: SPI1 before: CH_CFG %#x MODE %#x CS %#x STATUS %#x\n", rd(spi, 0), rd(spi, 8), rd(spi, 0xc), rd(spi, 0x14));
++	wr(spi, 0x00, 1u << 5);
++	delay(10);
++	wr(spi, 0x00, 0);
++	wr(spi, 0x08, 0);
++	wr(spi, 0x0c, 0x1u);
++	wr(spi, 0x00, 0x3u);
++	static const uint8_t regs[] = { 0x00, 0xfd, 0xfe, 0xff, 0x20, 0x21, 0x23, 0x24 };
++	uint8_t val[sizeof(regs)];
++	int err = 0;
++	for (unsigned i = 0; i < sizeof(regs); i++) {
++		uint8_t tx[3] = { 0x20, regs[i], 0 }, rx[3] = { 0, 0, 0 };
++		err |= fp_xfer(spi, tx, rx, 3);
++		val[i] = rx[2];
++	}
++	printf("SWEET A8 FP: ET5xx regs 00 %02x (0xAA = ready) | FD %02x FE %02x FF %02x (ET510C 00 66 00) | 20 %02x 21 %02x 23 %02x 24 %02x%s; DRDY gpa0-5 %u\n",
++	    val[0], val[1], val[2], val[3], val[4], val[5], val[6], val[7], err ? " (FIFO timeouts)" : "",
++	    0u);
++	printf("SWEET A8 FP: %s\n", val[0] == 0xaa ? "SENSOR ANSWERS: the fingerprint reader is present and usable over SPI from XNU" :
++	    "no 0xAA from register 0: sensor not ready, not wired as assumed, or the SPI clock/pins need more");
++	/* power off and put things back */
++	wr(spi, 0x00, 0);
++	wr(top, GPG3 + GPIO_DAT, rd(top, GPG3 + GPIO_DAT) & ~0x18u);
++	wr(top, GPG3 + GPIO_CON, gcon);
++	wr(top, GPP6 + GPIO_CON, pcon);
++	wr(cmu, 0x187c, div);
++}
++
+ /* ---- the battery ---- */
+ 
+ int
+@@ -426,6 +526,14 @@
+ 	motor_on_call = thread_call_allocate_with_options(motor_on_fn, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+ 	motor_off_call = thread_call_allocate_with_options(motor_off_fn, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+ 	ready = 1;
++	{
++		unsigned fp = 0;
++		if (PE_parse_boot_argn("sweetfp", &fp, sizeof(fp)) && fp) {
++			lck_mtx_lock(&a8pw_lock);
++			fp_probe();
++			lck_mtx_unlock(&a8pw_lock);
++		}
++	}
+ 	if (PE_parse_boot_argn("a8motor", &buzz, sizeof(buzz)) && buzz > 0) {
+ 		lck_mtx_lock(&a8pw_lock);
+ 		motor_buzz(buzz > 1000 ? 1000 : buzz);

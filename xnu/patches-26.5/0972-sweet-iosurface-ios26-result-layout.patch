@@ -1,0 +1,88 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -616,7 +616,56 @@
+ 		p[0x1b] = pl->elementHeight;
+ 	}
+ }
++
++/*
++ * xnu 0972: iOS 26's IOSurface.framework asks for a 0xc68-byte create/lookup result (iOS 16: 0xa68) with a new
++ * layout: a 0x88-byte header and up to 20 plane records of 0x98 bytes at 0x88. Read with the iOS 16 layout, the
++ * library took bytesPerElement/elementWidth/elementHeight (0x40) as the 64-bit surface offset, so every base address
++ * pointed ~16 MB past the mapping (r26-m7: SpringBoard crash-looped in vImageCopyBuffer at <mapping>+0x1010008).
++ * Header (from the IOSurfaceClientGet* accessors, client struct = result + 0x70): 0x0 data address, 0x8 state page,
++ * 0x10 timestamps, 0x18 id (u32), 0x20 alloc size, 0x28 width, 0x30 height, 0x38 bytes per row, 0x40 offset (all u64),
++ * 0x48 pixel format (u32), 0x58 plane count (u32), 0x60 bytes per element (u16), 0x62/0x63 element width/height,
++ * 0x64 cache mode (u32), 0x70 parent id (u32). Plane: 0x0 width, 0x8 height, 0x18 offset, 0x20 bytes per row,
++ * 0x28 size (u64), 0x30 bytes per element (u16), 0x32/0x33 element width/height; byte 0x6c must stay 0.
++ */
++#define SWEET_SURFACE_RESULT26_SIZE     0xc68
+ 
++static void
++sweet_surface_fill_result26(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
++{
++	uint64_t v;
++	bzero(out, SWEET_SURFACE_RESULT26_SIZE);
++	put64(out, 0x00, ref->data->getAddress());
++	put64(out, 0x08, ref->state->getAddress());
++	put64(out, 0x10, ref->state->getAddress() + SWEET_SURFACE_TIMESTAMPS);
++	put32(out, 0x18, s->id);
++	put64(out, 0x20, s->allocSize);
++	put64(out, 0x28, s->width);
++	put64(out, 0x30, s->height);
++	put64(out, 0x38, s->bytesPerRow);
++	put64(out, 0x40, s->offset);
++	put32(out, 0x48, s->pixelFormat);
++	put32(out, 0x58, s->planeCount);
++	memcpy(out + 0x60, &s->bytesPerElement, 2);
++	out[0x62] = s->elementWidth;
++	out[0x63] = s->elementHeight;
++	put32(out, 0x64, s->cacheMode);
++	put32(out, 0x70, s->parentID);
++	for (uint32_t i = 0; i < s->planeCount && i < 20; i++) {
++		uint8_t *p = out + 0x88 + i * 0x98;
++		const struct sweet_surface_plane *pl = &s->planes[i];
++		put64(p, 0x00, pl->width);
++		put64(p, 0x08, pl->height);
++		put64(p, 0x18, pl->offset);
++		put64(p, 0x20, pl->bytesPerRow);
++		v = pl->size;
++		put64(p, 0x28, v);
++		memcpy(p + 0x30, &pl->bytesPerElement, 2);
++		p[0x32] = pl->elementWidth;
++		p[0x33] = pl->elementHeight;
++	}
++}
++
+ static IOReturn
+ sweet_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
+ {
+@@ -646,16 +695,24 @@
+ 	if (ret != kIOReturnSuccess) {
+ 		return ret;
+ 	}
+-	uint8_t *out = (uint8_t *)IOMallocZeroData(SWEET_SURFACE_RESULT_SIZE);
++	uint64_t cap = args->structureOutputDescriptor != NULL ? args->structureOutputDescriptor->getLength() :
++	    args->structureOutputSize;
++	bool ios26 = cap >= SWEET_SURFACE_RESULT26_SIZE;       /* xnu 0972 */
++	uint32_t rsize = ios26 ? SWEET_SURFACE_RESULT26_SIZE : SWEET_SURFACE_RESULT_SIZE;
++	uint8_t *out = (uint8_t *)IOMallocZeroData(rsize);
+ 	if (out == NULL) {
+ 		ret = kIOReturnNoMemory;
+ 	} else {
+-		sweet_surface_fill_result(s, ref, out);
++		if (ios26) {
++			sweet_surface_fill_result26(s, ref, out);
++		} else {
++			sweet_surface_fill_result(s, ref, out);
++		}
+ 		if (existing) {
+ 			put64(out, 0x00, ~0ULL);        /* "already yours": use the cached client */
+ 		}
+-		ret = sweet_struct_out(args, out, SWEET_SURFACE_RESULT_SIZE);
+-		IOFreeData(out, SWEET_SURFACE_RESULT_SIZE);
++		ret = sweet_struct_out(args, out, rsize);
++		IOFreeData(out, rsize);
+ 	}
+ 	if (ret != kIOReturnSuccess && !existing) {
+ 		/* The caller never learns the id: undo this create/lookup. */

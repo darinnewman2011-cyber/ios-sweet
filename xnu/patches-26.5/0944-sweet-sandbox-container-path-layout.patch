@@ -1,0 +1,75 @@
+From 7e8e0e91192eb20768629f5f654fd42209ea5950 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 11:42:33 -0600
+Subject: [PATCH] 0944 sandbox container path: real op 0x42 layout, key on pid
+ version
+
+---
+ bsd/kern/sweet_amfi.c | 27 ++++++++++++++-------------
+ 1 file changed, 14 insertions(+), 13 deletions(-)
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 3be73e4..d016d5f 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -308,7 +308,7 @@ sweet_proc_start(pid_t pid)
+ 	proc_t p = proc_find(pid);
+ 	uint64_t t = 0;
+ 	if (p != PROC_NULL) {
+-		t = (uint64_t)p->p_start.tv_sec << 20 | (uint64_t)p->p_start.tv_usec;
++		t = (uint32_t)proc_pidversion(p);
+ 		proc_rele(p);
+ 	}
+ 	return t;
+@@ -317,35 +317,36 @@ sweet_proc_start(pid_t pid)
+ static int
+ sweet_ctr_set(user_addr_t arg)
+ {
++	/* libsystem_sandbox unpacks the audit token: args = {pid (token[5]), pidversion (token[7]), path *} */
+ 	extern void sweet_logf(const char *fmt, ...);
+ 	uint64_t a[3] = { 0 };
+-	uint32_t tok[8] = { 0 };
+ 	char path[256];
+ 	size_t done = 0;
+-	if (copyin(arg, a, sizeof(a)) || a[1] < sizeof(tok) || copyin((user_addr_t)a[0], tok, sizeof(tok)) ||
+-	    copyinstr((user_addr_t)a[2], path, sizeof(path), &done)) {
++	if (copyin(arg, a, sizeof(a)) || copyinstr((user_addr_t)a[2], path, sizeof(path), &done)) {
++		sweet_logf("SWEET SBX: set container path: bad args\n");
+ 		return EINVAL;
+ 	}
+-	pid_t pid = (pid_t)tok[5];
+-	uint64_t start = sweet_proc_start(pid);
++	pid_t pid = (pid_t)a[0];
++	uint64_t ver = (uint32_t)a[1];
+ 	lck_mtx_lock(&sweet_ctr_lock);
+ 	int slot = -1;
+ 	for (int i = 0; i < SWEET_CTR_MAX; i++) {
+-		if (sweet_ctr[i].pid == pid || (slot < 0 && sweet_ctr[i].pid == 0)) {
++		if (sweet_ctr[i].pid == pid) {
++			slot = i;
++			break;
++		}
++		if (slot < 0 && sweet_ctr[i].pid == 0) {
+ 			slot = i;
+-			if (sweet_ctr[i].pid == pid) {
+-				break;
+-			}
+ 		}
+ 	}
+ 	if (slot < 0) {
+-		slot = (int)(start % SWEET_CTR_MAX);
++		slot = (int)((uint32_t)pid % SWEET_CTR_MAX);
+ 	}
+ 	sweet_ctr[slot].pid = pid;
+-	sweet_ctr[slot].start = start;
++	sweet_ctr[slot].start = ver;
+ 	strlcpy(sweet_ctr[slot].path, path, sizeof(sweet_ctr[slot].path));
+ 	lck_mtx_unlock(&sweet_ctr_lock);
+-	sweet_logf("SWEET SBX: container of pid %d = %s\n", pid, path);
++	sweet_logf("SWEET SBX: container of pid %d (v%llu) = %s\n", pid, ver, path);
+ 	return 0;
+ }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

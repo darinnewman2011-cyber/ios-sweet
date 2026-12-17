@@ -1,0 +1,47 @@
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -90,6 +90,9 @@
+ 
+ #include <vm/vm_map_xnu.h>
+ #include <vm/vm_map.h>
++#if defined(SWEET)
++#include <vm/vm_map_internal.h>      /* 0988: vm_map_region */
++#endif
+ #include <sys/reason.h>
+ #include <security/mac_mach_internal.h>
+ #include <string.h>
+@@ -934,6 +937,33 @@
+ 			proc_selfname(name, sizeof(name));
+ 			sweet_logf("SWEET EXC: %s[%d] exc %d code 0x%llx 0x%llx from %p\n", name, proc_selfpid(), exception,
+ 			    code[0], codeCnt > 1 ? code[1] : 0, __builtin_return_address(0));
++			/*
++			 * xnu26 0988: for a bad access, the regions around the address (start-end, protection, user tag, share
++			 * mode, resident pages): SpringBoard's SIGBUS in CGImageTextureData hits the first byte of a page -- is it
++			 * the end of an IOSurface mapping, a mapped file, a guard?
++			 */
++			if (exception == EXC_BAD_ACCESS && codeCnt > 1) {
++				vm_map_t map = current_map();
++				uint64_t probe[2] = { code[1] - 1, code[1] };
++				for (int k = 0; k < 2; k++) {
++					vm_map_offset_ut at_u = (vm_map_offset_ut)probe[k];   /* plain integers in this config */
++					vm_map_size_ut size_u = 0;
++					vm_region_extended_info_data_t info;
++					mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
++					mach_port_t obj = MACH_PORT_NULL;
++					kern_return_t kr = vm_map_region(map, &at_u, &size_u, VM_REGION_EXTENDED_INFO,
++					    (vm_region_info_t)&info, &count, &obj);
++					uint64_t at = (uint64_t)at_u, size = (uint64_t)size_u;
++					if (kr == KERN_SUCCESS) {
++						sweet_logf("SWEET EXC: %s %s 0x%llx: region 0x%llx-0x%llx prot %d tag %u share %u resident %u\n",
++						    name, k ? "at" : "before", probe[k], (unsigned long long)at,
++						    (unsigned long long)(at + size), info.protection, info.user_tag, info.share_mode,
++						    info.pages_resident);
++					} else {
++						sweet_logf("SWEET EXC: %s %s 0x%llx: no region (%d)\n", name, k ? "at" : "before", probe[k], kr);
++					}
++				}
++			}
+ 			if (exception == EXC_CRASH) {
+ 				extern struct arm_saved_state *find_user_regs(thread_t);
+ 				struct arm_saved_state *us = find_user_regs(thread);

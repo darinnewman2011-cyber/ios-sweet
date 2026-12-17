@@ -1,0 +1,264 @@
+diff --git a/iokit/Kernel/arm/hid/IOHIDEvent.cpp b/iokit/Kernel/arm/hid/IOHIDEvent.cpp
+--- a/iokit/Kernel/arm/hid/IOHIDEvent.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEvent.cpp
+@@ -31,6 +31,7 @@
+ #pragma clang diagnostic pop
+ #include "IOHIDEvent.h"
+ #include "IOHIDEventData.h"
++#include "sweet_hid_wire26.h"   /* xnu26 0977 */
+ #include "IOHIDUsageTables.h"
+ #include "IOHIDPrivateKeys.h"
+ /* SWEET: no <math.h> in the kernel; only NAN is used */
+@@ -75,7 +76,7 @@
+ 
+     _data->size = (uint32_t)_capacity;
+     _children = NULL;
+-    (void)_parent;
++    _parent = NULL;
+     
+     return true;
+ }
+@@ -1413,6 +1414,7 @@
+ //==============================================================================
+ void IOHIDEvent::appendChild(IOHIDEvent *childEvent)
+ {
++    childEvent->_parent = this;     /* 0977: weak link (the parent retains its children) -> wire depth */
+     if (!_children) {
+         const OSObject *events[] = { childEvent };
+ 
+@@ -1548,7 +1550,9 @@
+ //==============================================================================
+ IOByteCount IOHIDEvent::getLength(UInt32 * count)
+ {
+-    IOByteCount length = _data->size;
++    /* 0977: iOS 26 wire format -- each event has its own queue header and the iOS 26 data size */
++    IOByteCount length = sweet_hid_wire_size(_data);
++    UInt32 subtree = 1;
+ 
+     length += sizeof(IOHIDSystemQueueElement);
+ 
+@@ -1561,13 +1565,14 @@
+ 
+         for(i=0 ;i<childCount; i++) {
+             if ( (child = (IOHIDEvent *)_children->getObject(i)) ) {
+-                length += child->getLength(count) - sizeof(IOHIDSystemQueueElement);
++                length += child->getLength(&subtree);
+             }
+         }
+     }
+ 
++    _eventCount = subtree;          /* this subtree's event count, written in its header */
+     if ( count )
+-        *count = *count + 1;
++        *count = *count + subtree;
+ 
+     return length;
+ }
+@@ -1579,13 +1584,12 @@
+ {
+     IOByteCount size = 0;
+ 
+-    size = _data->size;
+-
+-    if ( size > withLength )
++    /* 0977: depth from the parent link, data in the iOS 26 layout, children each behind their own header */
++    _data->depth = _parent ? (uint8_t)(_parent->_data->depth + 1) : 0;
++    size = sweet_hid_wire_write(_data, bytes, withLength);
++    if ( !size )
+         return 0;
+ 
+-    bcopy(_data, bytes, size);
+-
+     if ( _children )
+     {
+         UInt32          i, childCount;
+@@ -1595,7 +1599,10 @@
+ 
+         for(i=0 ;i<childCount; i++) {
+             if ( (child = (IOHIDEvent *)_children->getObject(i)) ) {
+-                size += child->appendBytes(bytes + size, withLength - size);
++                IOByteCount written = child->readBytes(bytes + size, withLength - size);
++                if ( !written )
++                    return 0;
++                size += written;
+             }
+         }
+     }
+@@ -1737,38 +1744,25 @@
+     //bytes += sizeof(IOHIDSystemQueueElement);
+     withLength -= sizeof(IOHIDSystemQueueElement);
+ 
+-    return appendBytes((UInt8 *)queueElement->payload, withLength);
++    IOByteCount data = appendBytes((UInt8 *)queueElement->payload, withLength);
++    return data ? sizeof(IOHIDSystemQueueElement) + data : 0;   /* 0977: header included */
+ }
+ 
+ OSData *IOHIDEvent::createBytes()
+ {
++    /* 0977: same bytes as readBytes (the iOS 26 wire format), not the old flat collection */
+     OSData *result = NULL;
+-    IOHIDSystemQueueElement queueElement = { 0 };
+-    
+-    result = OSData::withCapacity((unsigned int)getLength());
+-    require(result, exit);
+-    
+-    queueElement.timeStamp         = _timeStamp;
+-    queueElement.options           = _options;
+-    queueElement.eventCount        = _eventCount;
+-    queueElement.senderID          = _senderID;
+-    queueElement.attributeLength   = 0;
+-    
+-    result->appendBytes(&queueElement, sizeof(queueElement));
+-    result->appendBytes(_data, _data->size);
+-    
+-    require_quiet(_children, exit);
+-    
+-    for (unsigned int i = 0; i < _children->getCount(); i++) {
+-        IOHIDEvent *child = (IOHIDEvent *)_children->getObject(i);
+-        if (!child) {
+-            continue;
+-        }
+-        
+-        result->appendBytes(child->_data, child->_data->size);
++    IOByteCount length = getLength();
++    void *buffer = IOMallocZeroData(length);
++
++    if (!buffer) {
++        return NULL;
+     }
+-    
+-exit:
++    IOByteCount written = readBytes(buffer, length);
++    if (written) {
++        result = OSData::withBytes(buffer, (unsigned int)written);
++    }
++    IOFreeData(buffer, length);
+     return result;
+ }
+ 
+diff --git a/iokit/Kernel/arm/hid/sweet_hid_wire26.h b/iokit/Kernel/arm/hid/sweet_hid_wire26.h
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/hid/sweet_hid_wire26.h
+@@ -0,0 +1,121 @@
++/*
++ * xnu26 0977: the iOS 26 IOHID "current" wire format for events the kernel hands to userland.
++ *
++ * Ported by hand from malthiscode/ios-b1lte (xnu-overlay/iokit/Kernel/arm/hid/b2l_hid_wire.h, journal build-0089),
++ * BSD 2-Clause License, Copyright (c) 2026, the B2L port authors.
++ *
++ * iOS 26 IOKit (arm64) reads a digitizer event as 160 bytes: positions/pressures/orientation as doubles, generation
++ * count at 0x90 -- not the 104-byte IOFixed layout of the older IOHIDFamily these sources came from. It also expects a
++ * 28-byte IOHIDSystemQueueElement header in front of EVERY event of a collection (with that subtree's event count), and
++ * each child's depth = parent depth + 1. With the old flat 104-byte collections backboardd read finger coordinates as
++ * generation/didUpdate fields ("BKDigitizer: got an event update with generation:3 ... no pending items") and dropped
++ * every touch. Doubles are built from the IOFixed bits with integer math (no FP in the kernel).
++ */
++#ifndef SWEET_HID_WIRE26_H
++#define SWEET_HID_WIRE26_H
++
++struct sweet_digitizer_wire26 {
++	uint32_t size, type, options;
++	uint8_t  depth, reserved[3];
++	uint64_t x, y, z;                                       /* doubles */
++	uint32_t index, transducerType, identity, eventMask, childEventMask, buttonMask;
++	uint64_t pressure, auxPressure, twist;                  /* doubles */
++	uint32_t orientationType, pad;
++	uint64_t orientation[6];                                /* doubles */
++	uint32_t generationCount, willUpdateMask, didUpdateMask, tail;
++};
++static_assert(sizeof(struct sweet_digitizer_wire26) == 160, "iOS 26 digitizer event size");
++static_assert(__builtin_offsetof(struct sweet_digitizer_wire26, orientation) == 0x60, "iOS 26 orientation offset");
++static_assert(__builtin_offsetof(struct sweet_digitizer_wire26, generationCount) == 0x90, "iOS 26 generation offset");
++
++/* IOFixed (16.16) -> IEEE-754 double bits */
++static inline uint64_t
++sweet_fixed_to_double_bits(int32_t v)
++{
++	if (v == INT32_MIN) {
++		return 0x7ff8000000000000ULL;                   /* IOFixed NaN */
++	}
++	if (v == 0) {
++		return 0;
++	}
++	uint64_t sign = v < 0 ? (1ULL << 63) : 0;
++	uint32_t mag = v < 0 ? (uint32_t)(-(int64_t)v) : (uint32_t)v;
++	unsigned top = 31u - (unsigned)__builtin_clz(mag);     /* value = mag * 2^-16 */
++	uint64_t exp = (uint64_t)(top + 1023u - 16u);
++	uint64_t frac = ((uint64_t)mag << (52u - top)) & 0xfffffffffffffULL;
++	return sign | (exp << 52) | frac;
++}
++
++/* IEEE-754 double bits -> IOFixed (truncating), for events coming the other way */
++static inline int32_t
++sweet_double_bits_to_fixed(uint64_t b)
++{
++	unsigned exp = (unsigned)((b >> 52) & 0x7ff);
++	if (exp == 0x7ff) {
++		return INT32_MIN;
++	}
++	if (exp < 1007) {                                       /* |value| < 2^-16 */
++		return 0;
++	}
++	if (exp > 1037) {                                       /* |value| >= 2^15 */
++		return (b >> 63) ? INT32_MIN + 1 : INT32_MAX;
++	}
++	uint64_t m = (b & 0xfffffffffffffULL) | (1ULL << 52);
++	uint64_t mag = m >> (1059u - exp);                      /* 52 - (exp - 1023) - 16 */
++	return (b >> 63) ? -(int32_t)mag : (int32_t)mag;
++}
++
++static inline size_t
++sweet_hid_wire_size(const IOHIDEventData *d)
++{
++	return d->type == kIOHIDEventTypeDigitizer ? sizeof(struct sweet_digitizer_wire26) : d->size;
++}
++
++/* Writes one event's data (no header) in the iOS 26 layout. Returns bytes written, 0 if it does not fit. */
++static inline size_t
++sweet_hid_wire_write(const IOHIDEventData *d, void *out, size_t cap)
++{
++	size_t n = sweet_hid_wire_size(d);
++	if (cap < n) {
++		return 0;
++	}
++	if (d->type != kIOHIDEventTypeDigitizer) {
++		memcpy(out, d, n);
++		return n;
++	}
++	if (d->size != sizeof(IOHIDDigitizerEventData)) {
++		return 0;
++	}
++	const IOHIDDigitizerEventData *v = (const IOHIDDigitizerEventData *)d;
++	struct sweet_digitizer_wire26 w;
++	memset(&w, 0, sizeof(w));
++	w.size = sizeof(w);
++	w.type = d->type;
++	memcpy(&w.options, &v->options, sizeof(w.options));
++	w.depth = v->depth;
++	w.x = sweet_fixed_to_double_bits(v->position.x);
++	w.y = sweet_fixed_to_double_bits(v->position.y);
++	w.z = sweet_fixed_to_double_bits(v->position.z);
++	w.index = v->transducerIndex;
++	w.transducerType = v->transducerType;
++	w.identity = v->identity;
++	w.eventMask = v->eventMask;
++	w.childEventMask = v->childEventMask;
++	w.buttonMask = v->buttonMask;
++	w.pressure = sweet_fixed_to_double_bits(v->pressure);
++	w.auxPressure = sweet_fixed_to_double_bits(v->auxPressure);
++	w.twist = sweet_fixed_to_double_bits(v->twist);
++	w.orientationType = v->orientationType;
++	int32_t o[6];
++	memcpy(o, &v->orientation, sizeof(o));
++	for (unsigned i = 0; i < 6; i++) {
++		w.orientation[i] = sweet_fixed_to_double_bits(o[i]);
++	}
++	w.generationCount = v->generationCount;
++	w.willUpdateMask = v->willUpdateMask;
++	w.didUpdateMask = v->didUpdateMask;
++	memcpy(out, &w, sizeof(w));
++	return sizeof(w);
++}
++
++#endif /* SWEET_HID_WIRE26_H */

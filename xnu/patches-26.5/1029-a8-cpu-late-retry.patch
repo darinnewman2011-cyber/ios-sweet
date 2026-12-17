@@ -1,0 +1,45 @@
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -35,6 +35,8 @@
+ static SweetCPU *sweet_cpus[MAX_CPUS];
+ static uint32_t sweet_cpus_registered;
+ 
++static uint64_t sweet_cpu_on_mpidr[8], sweet_cpu_on_entry[8];   /* xnu 1029 */
++
+ /* SMCCC 1.0: x0 is the signed PSCI result; do not assume x1-x17 survive. */
+ static int32_t
+ sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
+@@ -166,8 +168,24 @@
+ 		}
+ 		/* processor_start() is asynchronous for secondaries in this XNU. */
+ 		nanoseconds_to_deadline(5 * NSEC_PER_SEC, &deadline);
++		/*
++		 * xnu 1029: 1013's retry covers a core only if another core is started after it; the start order varies, so
++		 * the LAST core (cpu6 in the 2026-11-29 panics) had none. One more CPU_ON here after 2.5 s for a core that
++		 * has not entered initCPU at all (safe: its first start is dead, as in 1013).
++		 */
++		uint64_t retry_at;
++		nanoseconds_to_deadline(5 * NSEC_PER_SEC / 2, &retry_at);
++		bool retried = false;
+ 		while (__atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) == 0 ||
+ 		    !sweet_cpu_signal_is_enabled(i)) {
++			if (!retried && i != 0 && mach_absolute_time() > retry_at &&
++			    __atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) == 0 && sweet_cpu_on_entry[i & 7] != 0) {
++				retried = true;
++				CleanPoC_Dcache();
++				__builtin_arm_dsb(DSB_SY);
++				int32_t rc3 = sweet_psci_cpu_on(sweet_cpu_on_mpidr[i & 7], sweet_cpu_on_entry[i & 7], i);
++				sweet_logf("SWEET CPU: cpu=%u not in after 2.5 s: CPU_ON again, rc=%d\n", i, rc3);
++			}
+ 			if (mach_absolute_time() > deadline) {
+ 				sweet_logf("SWEET CPU: cpu=%u mpidr=0x%x NOT alive after 5s\n",
+ 				    i, topology->cpus[i].phys_id);
+@@ -329,6 +347,8 @@
+ 	prev_cpu = this;
+ 	prev_mpidr = cpu->phys_id;
+ 	prev_entry = entry;
++	sweet_cpu_on_mpidr[getCPUNumber() & 7] = cpu->phys_id;     /* xnu 1029: for the boot loop's retry */
++	sweet_cpu_on_entry[getCPUNumber() & 7] = entry;
+ 	sweet_logf("SWEET CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\n",
+ 	    getCPUNumber(), cpu->phys_id, (uint64_t)entry, getCPUNumber());
+ 	/*

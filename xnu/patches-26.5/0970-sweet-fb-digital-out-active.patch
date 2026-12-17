@@ -1,0 +1,26 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -79,6 +79,7 @@
+ 	kSweetFBGetID                   = 7,
+ 	kSweetFBGetDisplaySize          = 8,
+ 	kSweetFBRequestPowerChange      = 12,
++	kSweetFBGetDigitalOutState      = 25,
+ 	kSweetFBIsMainDisplay           = 18,
+ 	kSweetFBGetDotPitch             = 28,
+ 	kSweetFBNotifications           = 72,
+@@ -814,6 +815,15 @@
+ 		outCount = 2;
+ 		break;
+ 	case kSweetFBIsMainDisplay:
++		out[0] = 1;
++		outCount = 1;
++		break;
++	case kSweetFBGetDigitalOutState:
++		/* xnu 0970: iOS 26 QuartzCore CA::IOMobileFramebuffer::get_hotplug_state() reads this (kern_GetDigitalOutState,
++		 * one scalar out) and CA::WindowServer::IOMFBDisplay::update_framebuffer_locked() logs "Display %u
++		 * get_hotplug_state - not active" and returns before allocating any framebuffer when it is 0: backboardd
++		 * then never wraps an IOSurface as a Metal texture and only swaps layer 0 with no surface (r26-m1..m5).
++		 * The panel is always connected: report it active. */
+ 		out[0] = 1;
+ 		outCount = 1;
+ 		break;

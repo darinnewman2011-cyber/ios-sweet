@@ -1,0 +1,46 @@
+From c6dcc4ab006109e73a1a2371fd5951ec61942de6 Mon Sep 17 00:00:00 2001
+From: Darin <darin@Darins-MacBook-Pro.local>
+Date: Wed, 25 Nov 2026 04:10:34 -0600
+Subject: [PATCH] 0922 dump sandbox op args
+
+---
+ bsd/kern/sweet_amfi.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index bce6e26..7409b04 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -295,6 +295,29 @@ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		proc_name(proc_pid(p), name, sizeof(name));
+ 		printf("SWEET Sandbox: %s op %d\n", name, call);
+ 	}
++	{
++		extern void sweet_logf(const char *fmt, ...);
++		static int sweet_sbx_dump_n;
++		if ((call == 4 || call == 5 || call == 6 || call == 15 || call == 16) && arg != USER_ADDR_NULL &&
++		    sweet_sbx_dump_n++ < 40) {
++			uint64_t a[8] = { 0 };
++			char name[32];
++			proc_name(proc_pid(p), name, sizeof(name));
++			(void)copyin(arg, a, sizeof(a));
++			sweet_logf("SWEET SBX: %s op %d args %llx %llx %llx %llx %llx %llx %llx %llx\n", name, call,
++			    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
++			for (int i = 0; i < 8; i++) {
++				char str[96];
++				size_t done = 0;
++				if (a[i] < 0x100000000ULL || a[i] > 0x7fffffffffULL) {
++					continue;
++				}
++				if (copyinstr((user_addr_t)a[i], str, sizeof(str), &done) == 0 && done > 1) {
++					sweet_logf("SWEET SBX:   a%d = \"%s\"\n", i, str);
++				}
++			}
++		}
++	}
+ 	switch (call) {
+ 	case 4:         /* container path (audit token / pid) */
+ 	case 5:         /* extension issue */
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,3967 @@
+--- a/bsd/dev/sweet_a8wlbt.c
++++ b/bsd/dev/sweet_a8wlbt.c
+@@ -45,347 +45,3144 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+-
+-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+-extern kern_return_t thread_terminate(thread_t);
+-void sweet_a8_wlbt_init(void);
+-
+-#define SHM_PA          0xe9000000u
+-#define SHM_SIZE        0x400000u
+-#define MBOX_PA         0x120c0000u
+-#define PMU_PA          0x11c80000u
+-#define INTMR0          0x010u
+-#define INTCR0          0x00cu
+-#define INTSR0          0x014u
+-#define INTMR1          0x024u
+-#define INTCR1          0x020u
+-#define INTSR1          0x028u
+-#define IS_VERSION      0x050u
+-#define ISSR(n)         (0x080u + 4u * (n))
+-#define WIFI_CTRL_NS    0x140u
+-#define WIFI_CTRL_S     0x144u
+-#define WIFI_STAT       0x148u
+-#define CENTRAL_SEQ_ST  0x384u
+-#define MEM_CONFIG0     0x7300u
+-#define MEM_CONFIG1     0x7304u
+-#define MEM_CONFIG2     0x7308u         /* BAAW1 size >> 12 (BT-ABOX shared memory) */
+-#define MEM_CONFIG3     0x730cu         /* BAAW1 base >> 12 */
+-#define BTABOX_PA       0xa0000000u     /* low-bank RAM XNU never uses (it runs from 0x880000000) */
+-#define BTABOX_SIZE     0x400000u       /* the DT's btabox_rmem size */
+-#define BOOT_RST_CFG    0x7330u
+-#define EXT_REG_OPTION  0x3648u
+-#define EXT_REG_STATUS  0x3644u
+-#define FW_PATH         "/sweet/fw/mx140.bin"
+-
+-static vm_offset_t shm, mbox, pmu;
+-static int wlbt_chan;
+-static uint32_t heap_next;
+-static uint8_t conf[200];
+-static uint32_t conf_len;
+-
+-struct stream {
+-	uint32_t buf, num, size, ridx, widx;
+-	uint8_t rbit, wbit;
+-};
+-static struct stream mgmt_in, mgmt_out, gdb4_in, gdb4_out, gdbm_in, gdbm_out, log_in;
+-
+-static uint32_t
+-rd(vm_offset_t b, uint32_t off)
+-{
+-	uint32_t v = *(volatile uint32_t *)(b + off);
+-	__asm__ volatile ("dmb oshld" ::: "memory");
+-	return v;
+-}
+-
+-static void
+-wr(vm_offset_t b, uint32_t off, uint32_t v)
+-{
+-	__asm__ volatile ("dmb oshst" ::: "memory");
+-	*(volatile uint32_t *)(b + off) = v;
+-	__asm__ volatile ("dsb osh" ::: "memory");
+-}
+-
+-static void
+-sleep_ms(uint32_t ms)
+-{
+-	uint64_t deadline;
+-	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+-	(void)assert_wait_deadline(&wlbt_chan, THREAD_UNINT, deadline);
+-	thread_block(THREAD_CONTINUE_NULL);
+-}
+-
+-static uint64_t
+-smc4(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
+-{
+-	register uint64_t x0 __asm__("x0") = fn;
+-	register uint64_t x1 __asm__("x1") = a1;
+-	register uint64_t x2 __asm__("x2") = a2;
+-	register uint64_t x3 __asm__("x3") = a3;
+-	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: "x4", "x5", "x6", "x7", "x8", "x9", "x10",
+-	    "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+-	return x0;
+-}
+-
+-/* The firmware file into the shared memory, a word at a time (it is device memory here). */
+-static int
+-load_firmware(uint32_t *size)
+-{
+-	vfs_context_t ctx = vfs_context_kernel();
+-	vnode_t vp = NULL;
+-	uint8_t *buf;
+-	off_t at = 0;
+-	int error;
+-
+-	*size = 0;
+-	if ((error = vnode_open(FW_PATH, FREAD, 0, 0, &vp, ctx))) {
+-		return error;
+-	}
+-	buf = kalloc_data(65536, Z_WAITOK);
+-	if (buf == NULL) {
+-		vnode_close(vp, FREAD, ctx);
+-		return ENOMEM;
+-	}
+-	for (;;) {
+-		int resid = 0;
+-
+-		error = vn_rdwr(UIO_READ, vp, (caddr_t)buf, 65536, at, UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), &resid,
+-		    vfs_context_proc(ctx));
+-		if (error) {
+-			break;
+-		}
+-		int got = 65536 - resid;
+-		if (got <= 0) {
+-			break;
+-		}
+-		if (at + got > (off_t)SHM_SIZE) {
+-			error = EFBIG;
+-			break;
+-		}
+-		for (int i = 0; i < got; i += 4) {
+-			uint32_t w = 0;
+-			memcpy(&w, buf + i, (size_t)(got - i < 4 ? got - i : 4));
+-			wr(shm, (uint32_t)(at + i), w);
+-		}
+-		at += got;
+-	}
+-	kfree_data(buf, 65536);
+-	vnode_close(vp, FREAD, ctx);
+-	*size = (uint32_t)at;
+-	return error;
+-}
+-
+-/* A bump allocator in the heap after the firmware (Linux's miframman: 4-byte aligned, here 16). */
+-static uint32_t
+-heap_alloc(uint32_t len)
+-{
+-	uint32_t at = heap_next;
+-
+-	heap_next = (heap_next + len + 15u) & ~15u;
+-	return at;
+-}
+-
+-static void
+-stream_make(struct stream *s, uint32_t num, uint32_t size, uint8_t rbit, uint8_t wbit, int to_ap)
+-{
+-	s->num = num;
+-	s->size = size;
+-	s->buf = heap_alloc(num * size);
+-	s->ridx = heap_alloc(4);
+-	s->widx = heap_alloc(4);
+-	s->rbit = rbit;
+-	s->wbit = wbit;
+-	for (uint32_t off = 0; off < num * size; off += 4) {
+-		wr(shm, s->buf + off, to_ap ? 0xffffffffu : 0);
+-	}
+-	wr(shm, s->ridx, 0);
+-	wr(shm, s->widx, 0);
+-}
+-
+-static void
+-put32(uint32_t v)
+-{
+-	memcpy(conf + conf_len, &v, 4);
+-	conf_len += 4;
+-}
+-
+-static void
+-put_stream(const struct stream *s)
+-{
+-	put32(s->buf);
+-	put32(s->num);
+-	put32(s->size);
+-	put32(s->ridx);
+-	put32(s->widx);
+-	conf[conf_len++] = s->rbit;
+-	conf[conf_len++] = s->wbit;
+-}
+-
+-/* Builds the configuration in the heap and returns its offset (mailbox 1). */
+-static uint32_t
+-mxconf_build(uint32_t runtime)
+-{
+-	uint32_t at;
+-
+-	heap_next = (runtime + 15u) & ~15u;
+-	at = heap_alloc(sizeof(conf));
+-	stream_make(&mgmt_in, 64, 8, 1, 0, 1);
+-	stream_make(&mgmt_out, 64, 8, 1, 2, 0);
+-	stream_make(&gdb4_in, 512, 4, 3, 2, 1);
+-	stream_make(&gdb4_out, 512, 4, 3, 0, 0);
+-	stream_make(&gdbm_in, 512, 4, 1, 4, 1);
+-	stream_make(&gdbm_out, 512, 4, 5, 0, 0);
+-	stream_make(&log_in, 4096, 4, 4, 6, 1);
+-	memset(conf, 0, sizeof(conf));
+-	conf_len = 0;
+-	put32(0x79828486u);
+-	put32(0u | (1u << 16));         /* major 0, minor 1 */
+-	put_stream(&mgmt_in);
+-	put_stream(&mgmt_out);
+-	put_stream(&gdb4_in);
+-	put_stream(&gdb4_out);
+-	put_stream(&gdbm_in);
+-	put_stream(&gdbm_out);
+-	put_stream(&log_in);
+-	for (uint32_t i = 0; i < sizeof(conf); i += 4) {
+-		uint32_t w;
+-
+-		memcpy(&w, conf + i, 4);
+-		wr(shm, at + i, w);
+-	}
+-	return at;
+-}
+-
+-static void
+-report(const char *when, uint32_t runtime, uint32_t panic_off)
+-{
+-	unsigned changed = 0;
+-
+-	for (uint32_t off = heap_next; off < heap_next + 0x10000 && off < SHM_SIZE; off += 4) {
+-		changed += rd(shm, off) != 0;
+-	}
+-	(void)runtime;
+-	printf("SWEET A8 WLBT: %s: CTRL_NS %#x STAT %#x | INTSR0 %#x INTSR1 %#x | mbox %#x %#x %#x %#x | mgmt in w%u r%u, out "
+-	    "w%u r%u, log w%u r%u, gdb4 w%u | heap words set %u | panic %08x %08x %08x %08x\n", when, rd(pmu, WIFI_CTRL_NS),
+-	    rd(pmu, WIFI_STAT), rd(mbox, INTSR0), rd(mbox, INTSR1), rd(mbox, ISSR(0)), rd(mbox, ISSR(1)), rd(mbox, ISSR(2)),
+-	    rd(mbox, ISSR(3)), rd(shm, mgmt_in.widx), rd(shm, mgmt_in.ridx), rd(shm, mgmt_out.widx), rd(shm, mgmt_out.ridx),
+-	    rd(shm, log_in.widx), rd(shm, log_in.ridx), rd(shm, gdb4_in.widx), changed, rd(shm, panic_off), rd(shm, panic_off + 4),
+-	    rd(shm, panic_off + 8), rd(shm, panic_off + 12));
+-}
+-
+-static void
+-dump_words(const char *what, uint32_t off, uint32_t words)
+-{
+-	for (uint32_t i = 0; i < words; i += 8) {
+-		printf("SWEET A8 WLBT: %s +%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", what, i * 4, rd(shm, off + i * 4),
+-		    rd(shm, off + i * 4 + 4), rd(shm, off + i * 4 + 8), rd(shm, off + i * 4 + 12), rd(shm, off + i * 4 + 16),
+-		    rd(shm, off + i * 4 + 20), rd(shm, off + i * 4 + 24), rd(shm, off + i * 4 + 28));
+-	}
+-}
+-
+-static void
+-final_dump(uint32_t panic_off)
+-{
+-	uint32_t w = rd(shm, mgmt_in.widx) % mgmt_in.num;
+-	uint32_t lw = rd(shm, log_in.widx);
+-
+-	printf("SWEET A8 WLBT: management packets from the core: %u (MM_START_IND is channel 0, payload 0)\n", w);
+-	for (uint32_t i = 0; i < w && i < 8; i++) {
+-		printf("SWEET A8 WLBT: mgmt %u: %08x %08x\n", i, rd(shm, mgmt_in.buf + i * 8), rd(shm, mgmt_in.buf + i * 8 + 4));
+-	}
+-	printf("SWEET A8 WLBT: mxlog write index %u\n", lw);
+-	dump_words("mxlog", log_in.buf, lw > 0 && lw < 64 ? ((lw + 7u) & ~7u) : 64);
+-	dump_words("panic record", panic_off, 56);
+-}
+-
+-static void
+-wlbt_thread(void *arg, wait_result_t wr_)
+-{
+-	uint32_t size = 0, runtime, entry, panic_off, magic;
+-	char build[80];
+-	int error;
+-
+-	(void)arg;
+-	(void)wr_;
+-	sleep_ms(60000);                /* the root file system is mounted and the boot is past its busiest */
+-	shm = ml_io_map(SHM_PA, SHM_SIZE);
+-	mbox = ml_io_map(MBOX_PA, 0x1000);
+-	pmu = ml_io_map(PMU_PA, 0x8000);
+-	if (!shm || !mbox || !pmu) {
+-		printf("SWEET A8 WLBT: cannot map the registers\n");
+-		goto out;
+-	}
+-	printf("SWEET A8 WLBT: 1 look: mailbox IS_VERSION %#x, WIFI_CTRL_NS %#x CTRL_S %#x STAT %#x, MEM_CONFIG0 %#x CONFIG1 %#x, "
+-	    "ext regulator option %#x status %#x\n", rd(mbox, IS_VERSION), rd(pmu, WIFI_CTRL_NS), rd(pmu, WIFI_CTRL_S),
+-	    rd(pmu, WIFI_STAT), rd(pmu, MEM_CONFIG0), rd(pmu, MEM_CONFIG1), rd(pmu, EXT_REG_OPTION), rd(pmu, EXT_REG_STATUS));
+-
+-	for (uint32_t off = 0; off < SHM_SIZE; off += 4) {
+-		wr(shm, off, 0);
+-	}
+-	if ((error = load_firmware(&size))) {
+-		printf("SWEET A8 WLBT: 2 load: %s: error %d (put the phone's /vendor/etc/wifi/mx140.bin there)\n", FW_PATH, error);
+-		goto out;
+-	}
+-	magic = rd(shm, 8);
+-	runtime = rd(shm, 36);
+-	entry = rd(shm, 40);
+-	panic_off = rd(shm, 176);
+-	for (int i = 0; i < (int)sizeof(build) - 1; i += 4) {
+-		uint32_t w = rd(shm, 48 + (uint32_t)i);
+-		memcpy(build + i, &w, 4);
+-	}
+-	build[sizeof(build) - 1] = '\0';
+-	printf("SWEET A8 WLBT: 2 load: %u bytes, magic %.4s, runtime length %#x, entry %#x, panic record at %#x, build %s\n",
+-	    size, (const char *)&magic, runtime, entry, panic_off, build);
+-	if (memcmp(&magic, "smxf", 4) != 0 || runtime >= SHM_SIZE || runtime < size || panic_off >= runtime) {
+-		printf("SWEET A8 WLBT: 2 load: not a firmware this probe understands; stopping\n");
+-		goto out;
+-	}
+-
+-	uint64_t tz = smc4(0x82000710u, 0, SHM_PA, SHM_SIZE);
+-	printf("SWEET A8 WLBT: 3 TrustZone window for the shared memory: SMC returns %#llx\n", tz);
+-
+-	wr(pmu, MEM_CONFIG1, (SHM_PA & 0xfffffc000u) >> 12);
+-	wr(pmu, MEM_CONFIG0, SHM_SIZE >> 12);
+-	{
+-		/* Stage 3b: the second window (BAAW1, BT-ABOX shared memory) Samsung's platform_mif_reset sets up next to the
+-		 * main one; ios61's panic record shows the core in abort mode 250 ms after start without it. */
+-		/* Not mapped or cleared: a second 4 MB ml_io_map panicked in kmem_alloc (ios62); the firmware does not
+-		 * need the window zeroed. */
+-		printf("SWEET A8 WLBT: 3b BT-ABOX window was CONFIG2 %#x CONFIG3 %#x; now %#x at %#x\n", rd(pmu, MEM_CONFIG2),
+-		    rd(pmu, MEM_CONFIG3), BTABOX_SIZE, BTABOX_PA);
+-		wr(pmu, MEM_CONFIG3, (BTABOX_PA & 0xfffffc000u) >> 12);
+-		wr(pmu, MEM_CONFIG2, BTABOX_SIZE >> 12);
+-	}
+-	wr(pmu, BOOT_RST_CFG, 0);
+-	for (int i = 0; i < 64; i++) {
+-		wr(mbox, ISSR(i), 0);
+-	}
+-	wr(mbox, INTMR0, 0xffff0000u);
+-	wr(mbox, INTMR1, 0x0000ffffu);
+-	wr(mbox, INTCR0, 0xffff0000u);
+-	wr(mbox, INTCR1, 0x0000ffffu);
+-	uint32_t conf_at = mxconf_build(runtime);
+-	printf("SWEET A8 WLBT: 4 configuration at %#x (%u bytes), mgmt in buf %#x idx %#x/%#x, log buf %#x, heap end %#x\n",
+-	    conf_at, conf_len, mgmt_in.buf, mgmt_in.ridx, mgmt_in.widx, log_in.buf, heap_next);
+-	wr(mbox, ISSR(0), entry);
+-	wr(mbox, ISSR(1), conf_at);
+-	wr(mbox, ISSR(2), 0xbcdeedcbu);
+-	wr(mbox, ISSR(3), 0);
+-	printf("SWEET A8 WLBT: 4 set up: MEM_CONFIG0 %#x CONFIG1 %#x, mailboxes %#x %#x %#x %#x\n", rd(pmu, MEM_CONFIG0),
+-	    rd(pmu, MEM_CONFIG1), rd(mbox, ISSR(0)), rd(mbox, ISSR(1)), rd(mbox, ISSR(2)), rd(mbox, ISSR(3)));
+-	report("before start", runtime, panic_off);
+-
+-	wr(pmu, EXT_REG_OPTION, rd(pmu, EXT_REG_OPTION) | 0x4u);
+-	wr(pmu, WIFI_CTRL_NS, rd(pmu, WIFI_CTRL_NS) | (1u << 1));
+-	wr(pmu, WIFI_CTRL_NS, rd(pmu, WIFI_CTRL_NS) & ~(1u << 2));
+-	wr(pmu, WIFI_CTRL_S, rd(pmu, WIFI_CTRL_S) | (1u << 3));
+-	printf("SWEET A8 WLBT: 5 started (PWRON, reset released, START)\n");
+-	for (int t = 1; t <= 20; t++) {
+-		char when[24];
+-
+-		sleep_ms(t <= 4 ? 250 : 1000);
+-		snprintf(when, sizeof(when), "watch %d", t);
+-		report(when, runtime, panic_off);
++#include <pexpert/device_tree.h>
++#include <sys/kern_event.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/kpi_socket.h>
++#include <sys/socket.h>
++#include <sys/sockio.h>
++#include <net/if.h>
++#include <net/if_dl.h>
++#include <net/if_types.h>
++#include <net/if_media.h>
++#include <net/if_ether.h>
++#include <net/kpi_interface.h>
++#include <net/kpi_protocol.h>
++#include <net/route.h>
++#include <net/dlil.h>
++#include <net/net_kev.h>
++#include <netinet/in.h>
++#include <kern/locks.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++extern void sweet_a8net_publish(int which, const char *text);   /* xnu 0140: what the Sweet Connect app shows */
++
++/* Tell Sweet Connect (Wi-Fi and Bluetooth pages) where the radio core is: "state <word> <detail>\n". */
++static void
++app_state(const char *word, const char *detail)
++{
++	char text[256];
++
++	snprintf(text, sizeof(text), "state %s %s\n", word, detail);
++	sweet_a8net_publish(0, text);
++	sweet_a8net_publish(1, text);
++}
++int sweet_a8_acpm_wlbt_flag(uint32_t *reply);  /* xnu 0139, sweet_a8acpm.c */
++void sweet_a8_wlbt_init(void);
++
++#define SHM_PA          0xe9000000u
++#define SHM_SIZE        0x400000u
++#define MBOX_PA         0x120c0000u
++#define PMU_PA          0x11c80000u
++#define INTMR0          0x010u
++#define INTCR0          0x00cu
++#define INTSR0          0x014u
++#define INTMR1          0x024u
++#define INTCR1          0x020u
++#define INTSR1          0x028u
++#define IS_VERSION      0x050u
++#define ISSR(n)         (0x080u + 4u * (n))
++#define WIFI_CTRL_NS    0x140u
++#define WIFI_CTRL_S     0x144u
++#define WIFI_STAT       0x148u
++#define CENTRAL_SEQ_ST  0x384u
++#define MEM_CONFIG0     0x7300u
++#define MEM_CONFIG1     0x7304u
++#define MEM_CONFIG2     0x7308u         /* BAAW1 size >> 12 (BT-ABOX shared memory) */
++#define MEM_CONFIG3     0x730cu         /* BAAW1 base >> 12 */
++#define BTABOX_PA       0xa0000000u     /* low-bank RAM XNU never uses (it runs from 0x880000000) */
++#define BTABOX_SIZE     0x400000u       /* the DT's btabox_rmem size */
++#define BOOT_RST_CFG    0x7330u
++#define EXT_REG_OPTION  0x3648u
++#define EXT_REG_STATUS  0x3644u
++#define FW_PATH         "/sweet/fw/mx140.bin"
++
++static vm_offset_t shm, mbox, pmu, mbox2;
++/* The firmware's boot code writes progress markers 0x11110001..0x11110012 to its mailbox index 4 = 0xa20e0080 in
++ * its map; it sees MAILBOX_WLBT 0x120c0000 at 0xa20c0000, so that is ISSR0 of the block at 0x120e0000. */
++#define MBOX2_PA        0x120e0000u
++static int wlbt_chan;
++static uint32_t heap_next;
++static uint8_t conf[200];
++static uint32_t conf_len;
++
++struct stream {
++	uint32_t buf, num, size, ridx, widx;
++	uint8_t rbit, wbit;
++};
++static struct stream mgmt_in, mgmt_out, gdb4_in, gdb4_out, gdbm_in, gdbm_out, log_in;
++
++static uint32_t
++rd(vm_offset_t b, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(b + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++wr(vm_offset_t b, uint32_t off, uint32_t v)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(b + off) = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static void
++sleep_ms(uint32_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&wlbt_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint64_t
++smc4(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = a3;
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: "x4", "x5", "x6", "x7", "x8", "x9", "x10",
++	    "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	return x0;
++}
++
++/* The firmware file into the shared memory, a word at a time (it is device memory here). */
++static int
++load_firmware(uint32_t *size)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULL;
++	uint8_t *buf;
++	off_t at = 0;
++	int error;
++
++	*size = 0;
++	if ((error = vnode_open(FW_PATH, FREAD, 0, 0, &vp, ctx))) {
++		return error;
++	}
++	buf = kalloc_data(65536, Z_WAITOK);
++	if (buf == NULL) {
++		vnode_close(vp, FREAD, ctx);
++		return ENOMEM;
++	}
++	for (;;) {
++		int resid = 0;
++
++		error = vn_rdwr(UIO_READ, vp, (caddr_t)buf, 65536, at, UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), &resid,
++		    vfs_context_proc(ctx));
++		if (error) {
++			break;
++		}
++		int got = 65536 - resid;
++		if (got <= 0) {
++			break;
++		}
++		if (at + got > (off_t)SHM_SIZE) {
++			error = EFBIG;
++			break;
++		}
++		for (int i = 0; i < got; i += 4) {
++			uint32_t w = 0;
++			memcpy(&w, buf + i, (size_t)(got - i < 4 ? got - i : 4));
++			wr(shm, (uint32_t)(at + i), w);
++		}
++		at += got;
++	}
++	kfree_data(buf, 65536);
++	vnode_close(vp, FREAD, ctx);
++	*size = (uint32_t)at;
++	return error;
++}
++
++/* A bump allocator in the heap after the firmware (Linux's miframman: 4-byte aligned, here 16). */
++static uint32_t
++heap_alloc(uint32_t len)
++{
++	uint32_t at = heap_next;
++
++	heap_next = (heap_next + len + 15u) & ~15u;
++	return at;
++}
++
++static void
++stream_make(struct stream *s, uint32_t num, uint32_t size, uint8_t rbit, uint8_t wbit, int to_ap)
++{
++	s->num = num;
++	s->size = size;
++	s->buf = heap_alloc(num * size);
++	s->ridx = heap_alloc(4);
++	s->widx = heap_alloc(4);
++	s->rbit = rbit;
++	s->wbit = wbit;
++	for (uint32_t off = 0; off < num * size; off += 4) {
++		wr(shm, s->buf + off, to_ap ? 0xffffffffu : 0);
++	}
++	wr(shm, s->ridx, 0);
++	wr(shm, s->widx, 0);
++}
++
++static void
++put32(uint32_t v)
++{
++	memcpy(conf + conf_len, &v, 4);
++	conf_len += 4;
++}
++
++static void
++put_stream(const struct stream *s)
++{
++	put32(s->buf);
++	put32(s->num);
++	put32(s->size);
++	put32(s->ridx);
++	put32(s->widx);
++	conf[conf_len++] = s->rbit;
++	conf[conf_len++] = s->wbit;
++	/* Samsung's mxconf.h writes "__packed struct ..." (the attribute before `struct` is ignored), so the real
++	 * mxstreamconf is 24 bytes: mx140 reads the bits at +0x14/+0x15 and the gdb streams at +0x38/+0x50/+0x68/+0x80.
++	 * The packed 22-byte layout made it memcpy to NULL (ios85: data abort DFSR 0x80d DFAR 0 after marker
++	 * 0x22220006, in the gdb-transport setup). */
++	conf[conf_len++] = 0;
++	conf[conf_len++] = 0;
++}
++
++/* Builds the configuration in the heap and returns its offset (mailbox 1). */
++static uint32_t
++mxconf_build(uint32_t runtime)
++{
++	uint32_t at;
++
++	heap_next = (runtime + 15u) & ~15u;
++	at = heap_alloc(sizeof(conf));
++	stream_make(&mgmt_in, 64, 8, 1, 0, 1);
++	stream_make(&mgmt_out, 64, 8, 1, 2, 0);
++	stream_make(&gdb4_in, 512, 4, 3, 2, 1);
++	stream_make(&gdb4_out, 512, 4, 3, 0, 0);
++	stream_make(&gdbm_in, 512, 4, 1, 4, 1);
++	stream_make(&gdbm_out, 512, 4, 5, 0, 0);
++	stream_make(&log_in, 4096, 4, 4, 6, 1);
++	memset(conf, 0, sizeof(conf));
++	conf_len = 0;
++	put32(0x79828486u);
++	put32(0u | (1u << 16));         /* major 0, minor 1 */
++	put_stream(&mgmt_in);
++	put_stream(&mgmt_out);
++	put_stream(&gdb4_in);
++	put_stream(&gdb4_out);
++	put_stream(&gdbm_in);
++	put_stream(&gdbm_out);
++	put_stream(&log_in);
++	for (uint32_t i = 0; i < sizeof(conf); i += 4) {
++		uint32_t w;
++
++		memcpy(&w, conf + i, 4);
++		wr(shm, at + i, w);
++	}
++	return at;
++}
++
++static void
++report(const char *when, uint32_t runtime, uint32_t panic_off)
++{
++	unsigned changed = 0;
++
++	for (uint32_t off = heap_next; off < heap_next + 0x10000 && off < SHM_SIZE; off += 4) {
++		changed += rd(shm, off) != 0;
++	}
++	(void)runtime;
++	printf("SWEET A8 WLBT: %s: boot marker %#x (mailbox2 ISSR1-7 %#x %#x %#x %#x %#x %#x %#x)\n", when, rd(mbox2, ISSR(0)),
++	    rd(mbox2, ISSR(1)), rd(mbox2, ISSR(2)), rd(mbox2, ISSR(3)), rd(mbox2, ISSR(4)), rd(mbox2, ISSR(5)),
++	    rd(mbox2, ISSR(6)), rd(mbox2, ISSR(7)));
++	printf("SWEET A8 WLBT: %s: CTRL_NS %#x STAT %#x | INTSR0 %#x INTSR1 %#x | mbox %#x %#x %#x %#x | mgmt in w%u r%u, out "
++	    "w%u r%u, log w%u r%u, gdb4 w%u | heap words set %u | panic %08x %08x %08x %08x\n", when, rd(pmu, WIFI_CTRL_NS),
++	    rd(pmu, WIFI_STAT), rd(mbox, INTSR0), rd(mbox, INTSR1), rd(mbox, ISSR(0)), rd(mbox, ISSR(1)), rd(mbox, ISSR(2)),
++	    rd(mbox, ISSR(3)), rd(shm, mgmt_in.widx), rd(shm, mgmt_in.ridx), rd(shm, mgmt_out.widx), rd(shm, mgmt_out.ridx),
++	    rd(shm, log_in.widx), rd(shm, log_in.ridx), rd(shm, gdb4_in.widx), changed, rd(shm, panic_off), rd(shm, panic_off + 4),
++	    rd(shm, panic_off + 8), rd(shm, panic_off + 12));
++}
++
++static void
++dump_words(const char *what, uint32_t off, uint32_t words)
++{
++	for (uint32_t i = 0; i < words; i += 8) {
++		printf("SWEET A8 WLBT: %s +%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", what, i * 4, rd(shm, off + i * 4),
++		    rd(shm, off + i * 4 + 4), rd(shm, off + i * 4 + 8), rd(shm, off + i * 4 + 12), rd(shm, off + i * 4 + 16),
++		    rd(shm, off + i * 4 + 20), rd(shm, off + i * 4 + 24), rd(shm, off + i * 4 + 28));
++	}
++}
++
++static void
++final_dump(uint32_t panic_off)
++{
++	uint32_t w = rd(shm, mgmt_in.widx) % mgmt_in.num;
++	uint32_t lw = rd(shm, log_in.widx);
++
++	printf("SWEET A8 WLBT: management packets from the core: %u (MM_START_IND is channel 0, payload 0)\n", w);
++	for (uint32_t i = 0; i < w && i < 8; i++) {
++		printf("SWEET A8 WLBT: mgmt %u: %08x %08x\n", i, rd(shm, mgmt_in.buf + i * 8), rd(shm, mgmt_in.buf + i * 8 + 4));
++	}
++	printf("SWEET A8 WLBT: mxlog write index %u\n", lw);
++	dump_words("mxlog", log_in.buf, lw > 0 && lw < 64 ? ((lw + 7u) & ~7u) : 64);
++	dump_words("panic record", panic_off, 56);
++}
++
++/*
++ * Stage 6 (xnu 0139): WLAN service + HIP4 + scan, once the core has sent MM_START_IND.
++ * Protocol facts read from Samsung's GPL scsc / scsc_wlan drivers (servman_messages.h, mifstream.c, cpacket_buffer.c,
++ * platform_mif.c, hip4.c/h, mbulk_def.h, mbulk.c, fapi.h, mlme.c, cfg80211_ops.c); no code copied.
++ *   service start: mgmt packet {chan 1, service 1 (WLAN), SM_MSG_START_REQ 0, ref of the HIP control block (LE32)}
++ *   HIP4 control (packed): init {0xcaaa0400, fw version, ref v4, ref v3} @0, config v3 @32, v4 @160 (120 bytes each),
++ *   scoreboard @320 (byte indices, host/fw owned), 6 queues of 256 refs @1344 + 1088 * q.
++ *   WLAN region (2 MB, 4 KB aligned): config 0, MIB (hcf minus 8-byte header) 0x2000, host buffers 0x3000 (ctl pool
++ *   0x70000, 32 x 2 KB), firmware buffers 0x80000.
++ *   mbulk header 20 bytes {next_ofs, flag, clas, pid, refcnt, dat_bufsz, sig_bufsz, len, head, chain}; the signal sits
++ *   at +24 (4 bytes the firmware reserves), data at +20 + head.
++ */
++#define INTGR1          0x01cu
++#define WL_SIZE         0x200000u
++#define WL_MIB          0x2000u
++#define WL_MIB_MAX      0x1000u
++#define WL_TX           0x3000u
++#define WL_TX_SIZE      0x7d000u
++#define WL_CTL          0x70000u
++#define WL_CTL_SLOT     0x800u
++#define WL_RX           0x80000u
++#define WL_RX_SIZE      0x100000u
++#define HC_INIT         0u
++#define HC_V3           32u
++#define HC_V4           160u
++#define HC_SCBRD        320u
++#define HC_Q(i)         (1344u + 1088u * (uint32_t)(i))
++#define FH_INT          5               /* from-host bits 0 (panic) and 1-4 are the mxconf streams' */
++#define TH_INT          7               /* to-host bits 0-6 likewise */
++#define SIG_ADD_SCAN_REQ        0x2005
++#define SIG_ADD_SCAN_CFM        0x2105
++#define SIG_SCAN_IND            0x2300
++#define SIG_SCAN_DONE_IND       0x2301
++#define SIG_ADD_VIF_REQ         0x2007
++#define SIG_ADD_VIF_CFM         0x2107
++#define SIG_DEL_VIF_REQ         0x2008
++#define SIG_CONNECT_REQ         0x200b
++#define SIG_CONNECT_CFM         0x210b
++#define SIG_CONNECT_RES         0x2200
++#define SIG_CONNECT_IND         0x2303
++#define SIG_CONNECTED_IND       0x2304
++#define SIG_DISCONNECTED_IND    0x2309
++#define SIG_PROC_STARTED_IND    0x230a
++enum { Q_FH_CTRL, Q_FH_DAT, Q_FH_RFB, Q_TH_CTRL, Q_TH_DAT, Q_TH_RFB };
++static const uint8_t q_layout[6][2] = { { 0, 64 }, { 1, 65 }, { 66, 2 }, { 67, 3 }, { 68, 4 }, { 5, 69 } };
++
++extern int IODTGetLoaderInfo(const char *key, void **infoAddr, int *infoSize);
++typedef int (*sweet_a8net_handler_t)(const char *cmd);
++extern void sweet_a8net_set_handler(int which, sweet_a8net_handler_t h);
++
++struct wnet {
++	uint8_t bssid[6];
++	char ssid[33];
++	int16_t rssi;
++	uint8_t secure;
++	uint16_t mhz;
++	uint16_t bint, cap;                     /* xnu 0175: beacon interval and capability info */
++	uint16_t ie_len;                        /* xnu 0175: the frame's information elements, for IO80211 */
++	uint8_t ie[1024];
++};
++static uint32_t wl;
++static unsigned ctl_slot;
++static uint8_t headroom, tailroom;
++static uint8_t wl_mac[6];
++static struct wnet nets[48];
++static int n_nets;
++static volatile int scan_req;
++static int scanning;
++static uint64_t scan_t0;
++static uint32_t wl_sigs, wl_scan_inds;
++static char wl_status[160];
++static char join_ssid[33];
++static volatile int join_req;
++static int vif_up, joining, connected;  /* station vif 1 added; join in progress; associated */
++static int a80211_on;                   /* boot-arg a8wifi80211=1: answer IO80211 (iokit/Kernel/arm/SweetA8WiFi.cpp) */
++static volatile int a11_scan_wanted, a11_scan_done_post;        /* xnu 0172, defined again below (tentative) */
++static uint32_t a11_scan_cursor;
++static volatile int a11_link_post, a11_leave_req;
++static int a11_power = 1;               /* xnu 0175: what wifid last set (the radio itself stays up) */      /* xnu 0173: 1 = link up, 2 = link down to report to wifid / the stack */
++static uint32_t rx_frames;
++static ifnet_t wl_ifp;
++static int dh_state, dh_tries;  /* DHCP: 0 idle, 1 DISCOVER sent, 2 REQUEST sent, 3 ACKed, 4 configured, 5 gave up */
++static char net_note[96];
++static uint8_t dh_ip[4], dh_srv[4], dh_mask[4], dh_gw[4], dh_dns[4];
++static void net_attach(void);
++static void net_rx(uint16_t dud, const uint8_t *f, uint32_t n);
++
++static inline void wl_dmb(void) { __asm__ volatile ("dmb sy" ::: "memory"); }
++static inline void wl_dsb(void) { __asm__ volatile ("dsb sy" ::: "memory"); }
++static uint8_t rd8(uint32_t off) { return *(volatile uint8_t *)(shm + off); }
++static void wr8(uint32_t off, uint8_t v) { *(volatile uint8_t *)(shm + off) = v; }
++static uint16_t rd16(uint32_t off) { return (uint16_t)(rd8(off) | (uint16_t)rd8(off + 1) << 8); }
++static void wr16(uint32_t off, uint16_t v) { wr8(off, (uint8_t)v); wr8(off + 1, (uint8_t)(v >> 8)); }
++static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
++
++static void
++ring_r4(int bit)
++{
++	wl_dsb();
++	wr(mbox, INTGR1, 1u << bit);
++}
++
++static uint8_t
++q_idx(int q, int r)
++{
++	wl_dmb();
++	return rd8(wl + HC_SCBRD + q_layout[q][r]);
++}
++
++static void
++q_set(int q, int r, uint8_t v)
++{
++	wl_dmb();
++	wr8(wl + HC_SCBRD + q_layout[q][r], v);
++	wl_dsb();
++}
++
++static int
++q_put(int q, uint32_t ref)
++{
++	uint8_t w = q_idx(q, 0), r = q_idx(q, 1);
++
++	if ((uint8_t)(w + 1) == r) {
++		return ENOSPC;
++	}
++	wr(shm, wl + HC_Q(q) + 4u * w, ref);
++	q_set(q, 0, (uint8_t)(w + 1));
++	ring_r4(FH_INT);
++	return 0;
++}
++
++/* One control signal (FAPI header + body in sig[]) with optional bulk data, from the host control pool. */
++static int
++sig_send(const uint8_t *sig, uint32_t sig_len, const uint8_t *data, uint32_t data_len)
++{
++	uint32_t m = wl + WL_CTL + WL_CTL_SLOT * ctl_slot;
++	uint32_t sbuf = ((20u + 4u + sig_len + 3u) & ~3u) - 20u;
++	uint32_t dbuf = data_len ? data_len + headroom + tailroom : 0;
++
++	if (20u + sbuf + dbuf > WL_CTL_SLOT) {
++		return E2BIG;
++	}
++	ctl_slot = (ctl_slot + 1) % 32;
++	for (uint32_t o = 0; o < 20u + sbuf + dbuf + 4u; o += 4) {
++		wr(shm, m + o, 0);
++	}
++	wr8(m + 4, 1 | 4);                      /* MBULK_F_SIG | MBULK_F_OBOUND: the firmware asserts (0x84afb/0x2a01,
++	                                         * ios87) unless (flag & 0x24) == 0x04; Linux sets it last in skb_to_mbulk */
++	wr8(m + 5, 1);                          /* MBULK_CLASS_FROM_HOST_CTL */
++	wr8(m + 6, 1);                          /* host control pool */
++	wr8(m + 7, data_len ? 1 : 0);
++	wr16(m + 8, (uint16_t)dbuf);
++	wr16(m + 10, (uint16_t)sbuf);
++	wr16(m + 12, (uint16_t)data_len);
++	wr16(m + 14, (uint16_t)(sbuf + (data_len ? headroom : 0)));
++	for (uint32_t i = 0; i < sig_len; i++) {
++		wr8(m + 24 + i, sig[i]);
++	}
++	for (uint32_t i = 0; i < data_len; i++) {
++		wr8(m + 20 + sbuf + headroom + i, data[i]);
++	}
++	wl_dsb();
++	return q_put(Q_FH_CTRL, m);
++}
++
++static uint32_t
++sig_hdr(uint8_t *s, uint16_t id, uint16_t vif)
++{
++	memset(s, 0, 64);
++	put16(s, id);
++	put16(s + 4, 0xc001);                   /* SLSI_TX_PROCESS_ID_MIN */
++	put16(s + 10, vif);
++	return 12;
++}
++
++static int
++same_ssid(const char *a, const char *b)
++{
++	for (int i = 0; i < 33; i++) {
++		if (a[i] != b[i]) {
++			return 0;
++		}
++		if (!a[i]) {
++			return 1;
++		}
++	}
++	return 1;
++}
++
++static void
++wl_publish(const char *word, const char *detail)
++{
++	static char text[4096];
++	uint8_t done[48] = { 0 };
++	int n = snprintf(text, sizeof(text), "state %s %s\n", word, detail);
++
++	if (connected && dh_state == 4) {       /* for Sweet Connect to hand to configd: address, mask, router, DNS */
++		n += snprintf(text + n, sizeof(text) - (size_t)n, "ip %u.%u.%u.%u\t%u.%u.%u.%u\t%u.%u.%u.%u\t%u.%u.%u.%u\ten2\n",
++		    dh_ip[0], dh_ip[1], dh_ip[2], dh_ip[3], dh_mask[0], dh_mask[1], dh_mask[2], dh_mask[3],
++		    dh_gw[0], dh_gw[1], dh_gw[2], dh_gw[3], dh_dns[0], dh_dns[1], dh_dns[2], dh_dns[3]);
++	}
++
++	/* strongest first, one line per SSID */
++	for (;;) {
++		int best = -1;
++		for (int i = 0; i < n_nets; i++) {
++			if (!done[i] && (best < 0 || nets[i].rssi > nets[best].rssi)) {
++				best = i;
++			}
++		}
++		if (best < 0 || n > (int)sizeof(text) - 96) {
++			break;
++		}
++		done[best] = 1;
++		int dup = 0;
++		for (int i = 0; i < n_nets; i++) {
++			if (i != best && done[i] == 2 && same_ssid(nets[i].ssid, nets[best].ssid)) {
++				dup = 1;
++			}
++		}
++		if (dup) {
++			continue;
++		}
++		done[best] = 2;
++		n += snprintf(text + n, sizeof(text) - (size_t)n, "net %s\t%d\t%d\t%d\n", nets[best].ssid, nets[best].rssi,
++		    nets[best].secure ? 1 : 0, connected && same_ssid(nets[best].ssid, join_ssid) ? 1 : 0);
++	}
++	sweet_a8net_publish(0, text);
++}
++
++static void
++scan_result(int16_t rssi, uint16_t freq_half_mhz, const uint8_t *f, uint32_t len)
++{
++	struct wnet w;
++	int i;
++
++	if (len < 36) {
++		return;
++	}
++	memset(&w, 0, sizeof(w));
++	for (i = 0; i < 6; i++) {
++		w.bssid[i] = f[16 + i];
++	}
++	w.rssi = rssi;
++	w.mhz = (uint16_t)(freq_half_mhz / 2);
++	w.secure = (f[34] & 0x10) ? 1 : 0;        /* capability: privacy */
++	w.bint = (uint16_t)(f[32] | f[33] << 8);
++	w.cap = (uint16_t)(f[34] | f[35] << 8);
++	w.ie_len = (uint16_t)MIN(len - 36, sizeof(w.ie));
++	memcpy(w.ie, f + 36, w.ie_len);
++	for (uint32_t p = 36; p + 2 <= len;) {
++		uint8_t id = f[p], l = f[p + 1];
++		if (p + 2 + l > len) {
++			break;
++		}
++		if (id == 0 && l <= 32) {
++			for (i = 0; i < l; i++) {
++				char c = (char)f[p + 2 + (uint32_t)i];
++				w.ssid[i] = (c < 32 || c == 127) ? '?' : c;
++			}
++			w.ssid[l] = 0;
++		} else if (id == 48) {
++			w.secure = 2;
++		} else if (id == 3 && l == 1 && w.mhz < 3000 && f[p + 2] >= 1 && f[p + 2] <= 14) {
++			/*
++			 * xnu 0182: a 2.4 GHz beacon is heard on neighbouring channels too; the DS Parameter Set names
++			 * the network's own channel (the join went out on 7 for an AP on 6 in ios141b)
++			 */
++			uint8_t c = f[p + 2];
++			w.mhz = (uint16_t)(c == 14 ? 2484 : 2407 + 5 * c);
++		}
++		p += 2u + l;
++	}
++	if (!w.ssid[0] || w.ssid[0] == '?') {
++		return;                         /* hidden network */
++	}
++	for (i = 0; i < n_nets; i++) {
++		if (memcmp(nets[i].bssid, w.bssid, 6) == 0) {
++			nets[i] = w;
++			return;
++		}
++	}
++	if (n_nets < (int)(sizeof(nets) / sizeof(nets[0]))) {
++		nets[n_nets++] = w;
++	}
++}
++
++static void
++send_scan(void)
++{
++	static const uint16_t mhz[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
++		                        5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
++		                        5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
++		                        5745, 5765, 5785, 5805, 5825 };
++	uint8_t s[64], d[160];
++	uint32_t dl = 0, ch;
++	int e;
++
++	sig_hdr(s, SIG_ADD_SCAN_REQ, 0);        /* scans go on vif 0; vif 1 exists only after MLME_ADD_VIF at connect */
++	put16(s + 12, 0x0100);                  /* scan id: ifnum 1 << 8 | SLSI_SCAN_HW_ID */
++	put16(s + 14, 2);                       /* FAPI_SCANTYPE_FULL_SCAN */
++	memcpy(s + 16, wl_mac, 6);
++	put16(s + 22, 0x0004);                  /* FAPI_REPORTMODE_REAL_TIME */
++	d[dl++] = 0;                            /* wildcard SSID element */
++	d[dl++] = 0;
++	{
++		static const uint8_t timing[19] = { 0xdd, 0x11, 0x00, 0x16, 0x32, 0x01, 0x01 };
++		memcpy(d + dl, timing, sizeof(timing));
++		dl += sizeof(timing);
++	}
++	ch = dl;
++	d[dl++] = 0xdd;
++	d[dl++] = 5;
++	d[dl++] = 0x00;
++	d[dl++] = 0x16;
++	d[dl++] = 0x32;
++	d[dl++] = 0x01;
++	d[dl++] = 0x02;
++	for (unsigned i = 0; i < sizeof(mhz) / sizeof(mhz[0]); i++) {
++		put16(d + dl, (uint16_t)(mhz[i] * 2));
++		d[dl + 2] = 0;                  /* active */
++		dl += 3;
++		d[ch + 1] = (uint8_t)(d[ch + 1] + 3);
++	}
++	n_nets = 0;
++	e = sig_send(s, 36, d, dl);
++	printf("SWEET A8 WIFI: scan request sent: error %d (%u bytes of elements)\n", e, dl);
++	scanning = (e == 0);
++	scan_t0 = mach_absolute_time();
++	wl_publish("on", e ? "scan request could not be queued" : "scanning...");
++}
++
++/* A signal with no body beyond vif + 3 spares (MLME_CONNECT_RES, MLME_DEL_VIF_REQ). */
++static int
++short_sig(uint16_t id)
++{
++	uint8_t s[64];
++
++	sig_hdr(s, id, 1);
++	return sig_send(s, 24, NULL, 0);
++}
++
++/*
++ * xnu 0181: MLME_SET_REQ (0x2002, vif 0) with one MIB entry, as slsi_mlme_set does. Android sets the country
++ * (unifiDefaultCountry, PSID 0x1F4D) right after Wi-Fi starts; the firmware otherwise stays on its world
++ * domain. The confirm (0x2102) carries the rejected entries, if any (printed as a plain signal).
++ */
++static void
++wl_set_country(const char *cc)
++{
++	uint8_t s[64], m[10] = { 0x4d, 0x1f, 5, 0, 0xa1, 3, (uint8_t)cc[0], (uint8_t)cc[1], 0, 0 };
++	int e;
++
++	sig_hdr(s, 0x2002, 0);
++	e = sig_send(s, 24, m, sizeof(m));
++	printf("SWEET A8 WIFI: country %c%c set: error %d\n", cc[0], cc[1], e);
++}
++
++static void
++del_vif(void)
++{
++	if (vif_up) {
++		(void)short_sig(SIG_DEL_VIF_REQ);
++		vif_up = 0;
++	}
++	if (connected && a80211_on) {
++		a11_link_post = 2;
++	}
++	connected = 0;
++	dh_state = 0;
++	if (wl_ifp) {
++		ifnet_set_flags(wl_ifp, 0, IFF_RUNNING);
++	}
++}
++
++static int join_idx = -1;
++static uint64_t join_t0;
++static int fwlog_left, join_retry, auto_join;
++static int mxlog_left = 150;            /* xnu 0182: firmware mxlog records to print (first ones after start, too) */
++static uint32_t log_sigs;
++
++/*
++ * Association-request elements, as Linux's slsi_mlme_connect_info_elements hands wpa_supplicant's over
++ * (MLME_ADD_INFO_ELEMENTS_REQ, purpose ASSOCIATION_REQUEST): Extended Capabilities with extended channel
++ * switching (bit 2) and operating mode notification (bit 62), wpa_supplicant's station defaults.
++ */
++static void
++send_assoc_ies(void)
++{
++	static const uint8_t ext_cap[] = { 0x7f, 8, 0x04, 0, 0, 0, 0, 0, 0, 0x40 };
++	uint8_t s[64];
++	int e;
++
++	sig_hdr(s, 0x2004, 1);
++	put16(s + 12, 0x0010);                  /* FAPI_PURPOSE_ASSOCIATION_REQUEST */
++	e = sig_send(s, 26, ext_cap, sizeof(ext_cap));
++	printf("SWEET A8 WIFI: association elements: error %d\n", e);
++}
++
++static void
++send_add_vif(void)
++{
++	uint8_t s[64];
++	int e;
++
++	sig_hdr(s, SIG_ADD_VIF_REQ, 1);
++	memcpy(s + 12, wl_mac, 6);              /* interface address */
++	put16(s + 18, 2);                       /* FAPI_VIFTYPE_STATION; device address stays zero (no P2P) */
++	e = sig_send(s, 38, NULL, 0);
++	printf("SWEET A8 WIFI: add station vif: error %d\n", e);
++}
++
++static void
++send_connect(void)
++{
++	uint8_t s[64], d[40];
++	uint32_t l = (uint32_t)strlen(nets[join_idx].ssid);
++	int e;
++
++	sig_hdr(s, SIG_CONNECT_REQ, 1);
++	memcpy(s + 12, nets[join_idx].bssid, 6);
++	put16(s + 18, 0);                       /* NL80211_AUTHTYPE_OPEN_SYSTEM */
++	put16(s + 20, (uint16_t)(nets[join_idx].mhz * 2));
++	d[0] = 0;                               /* SSID element; no RSN element for an open network */
++	d[1] = (uint8_t)l;
++	memcpy(d + 2, nets[join_idx].ssid, l);
++	send_assoc_ies();
++	fwlog_left = 150;                       /* firmware debug text during the join */
++	mxlog_left = 600;                       /* xnu 0182: and the firmware's mxlog records */
++	e = sig_send(s, 34, d, 2 + l);
++	printf("SWEET A8 WIFI: connect request to %s on %u MHz: error %d\n", nets[join_idx].ssid, nets[join_idx].mhz, e);
++}
++
++static void
++start_join(void)
++{
++	join_idx = -1;
++	for (int i = 0; i < n_nets; i++) {
++		if (same_ssid(nets[i].ssid, join_ssid) && (join_idx < 0 || nets[i].rssi > nets[join_idx].rssi)) {
++			join_idx = i;
++		}
++	}
++	if (join_idx < 0) {
++		wl_publish("on", "that network was not in the last scan; scan again and retry");
++		return;
++	}
++	if (nets[join_idx].secure) {
++		wl_publish("on", "password networks come in the next build; open networks work now");
++		return;
++	}
++	if (connected) {
++		del_vif();
++	}
++	joining = 1;
++	join_retry = 0;
++	join_t0 = mach_absolute_time();
++	snprintf(wl_status, sizeof(wl_status), "joining %s...", join_ssid);
++	wl_publish("on", wl_status);
++	if (vif_up) {
++		send_connect();
++	} else {
++		send_add_vif();
++	}
++}
++
++/*
++ * xnu 0182: the firmware's mxlog stream (to-AP, 4-byte packets): always drained so it never fills, printed
++ * as raw words while a join is in progress (mxlog_left lines). Records are | sync 0x9669 | lvl | len || tstamp ||
++ * offset into debug/common/log-strings.bin || args |; tools/a8-mxlog.py decodes them on the Mac.
++ */
++static void
++mxlog_drain(void)
++{
++	uint32_t r = rd(shm, log_in.ridx) % log_in.num, w = rd(shm, log_in.widx) % log_in.num;
++	uint32_t v[8], n = 0;
++
++	while (r != w) {
++		v[n++] = rd(shm, log_in.buf + r * 4);
++		r = (r + 1) % log_in.num;
++		if (n == 8 || r == w) {
++			if (mxlog_left > 0) {
++				mxlog_left--;
++				printf("SWEET A8 MXLOG: %08x %08x %08x %08x %08x %08x %08x %08x /%u\n", v[0], n > 1 ? v[1] : 0,
++				    n > 2 ? v[2] : 0, n > 3 ? v[3] : 0, n > 4 ? v[4] : 0, n > 5 ? v[5] : 0, n > 6 ? v[6] : 0,
++				    n > 7 ? v[7] : 0, n);
++			}
++			n = 0;
++		}
++	}
++	wr(shm, log_in.ridx, r);
++}
++
++static void
++join_failed(const char *what, uint16_t res)
++{
++	joining = 0;
++	snprintf(wl_status, sizeof(wl_status), "%s (result %#x)", what, res);
++	printf("SWEET A8 WIFI: %s\n", wl_status);
++	del_vif();
++	wl_publish("on", wl_status);
++	if (auto_join > 0) {
++		scan_req = 1;                   /* a8join: scan again, then the next attempt */
++	}
++}
++
++static void
++wl_signal(uint32_t sig, uint32_t sig_len, const uint8_t *dat, uint32_t dat_len)
++{
++	uint16_t id = rd16(sig);
++
++	wl_sigs++;
++	if (id == 0x8301) {                     /* firmware debug text: shown while a join is in progress */
++		if (fwlog_left > 0 && dat_len) {
++			char t[121];
++			uint32_t k = 0;
++			fwlog_left--;
++			for (uint32_t i = 0; i < dat_len && k < sizeof(t) - 1; i++) {
++				t[k++] = (dat[i] >= 32 && dat[i] < 127) ? (char)dat[i] : '.';
++			}
++			t[k] = 0;
++			printf("SWEET A8 WIFI: fw %04x %04x %04x: %s\n", rd16(sig + 10), rd16(sig + 12), rd16(sig + 14), t);
++			if (rd16(sig + 10) == 0x0001) {
++				/* xnu 0180: frame records (module 1) in hex too: rates, capability, status codes */
++				char h[3 * 48 + 1];
++				for (uint32_t off = 0; off < dat_len && off < 192; off += 48) {
++					uint32_t m = 0;
++					for (uint32_t i = off; i < dat_len && i < off + 48; i++) {
++						static const char hx[] = "0123456789abcdef";
++						h[m++] = hx[dat[i] >> 4];
++						h[m++] = hx[dat[i] & 15];
++						h[m++] = ' ';
++					}
++					h[m] = 0;
++					printf("SWEET A8 WIFI: fw hex +%03u: %s\n", off, h);
++				}
++			}
++		}
++		return;
++	}
++	if (id == 0x8302) {                     /* DEBUG_FAULT_IND: the arg names the firmware's check (movs r1, #arg) */
++		printf("SWEET A8 WIFI: firmware fault %#x arg %#x count %u cpu %u vif %u\n", rd16(sig + 12), (uint32_t)rd16(sig + 20) | (uint32_t)rd16(sig + 22) << 16,
++		    rd16(sig + 14), rd16(sig + 24), rd16(sig + 10));
++		return;
++	}
++	if (++log_sigs <= 300 && id != SIG_SCAN_IND) {
++		printf("SWEET A8 WIFI: signal %#x from the firmware (%u + %u bytes): %04x %04x %04x %04x\n", id, sig_len, dat_len,
++		    rd16(sig + 10), rd16(sig + 12), rd16(sig + 14), rd16(sig + 16));
++	}
++	switch (id) {
++	case SIG_ADD_SCAN_CFM:
++		if (rd16(sig + 12) != 0) {
++			snprintf(wl_status, sizeof(wl_status), "scan refused (result %#x)", rd16(sig + 12));
++			scanning = 0;
++			wl_publish("on", wl_status);
++		}
++		break;
++	case SIG_SCAN_IND:
++		wl_scan_inds++;
++		scan_result((int16_t)rd16(sig + 14), rd16(sig + 12), dat, dat_len);
++		break;
++	case SIG_SCAN_DONE_IND:
++		scanning = 0;
++		if (a11_scan_wanted) {          /* xnu 0172: tell wifid (APPLE80211_M_SCAN_DONE) from the Wi-Fi thread */
++			a11_scan_wanted = 0;
++			a11_scan_cursor = 0;
++			a11_scan_done_post = 1;
++		}
++		snprintf(wl_status, sizeof(wl_status), "%d networks found (%u results)", n_nets, wl_scan_inds);
++		printf("SWEET A8 WIFI: scan done: %u results, %d networks\n", wl_scan_inds, n_nets);
++		{
++			/*
++			 * xnu 0179: every 4th scan, each network as IO80211 gets it (why Settings lists some and not
++			 * others): MHz, RSSI, capability, secure, IE ids (and the first 6 bytes of vendor elements, 221).
++			 */
++			static uint32_t dump_n;
++			if ((dump_n++ & 3) == 0) {
++				for (int i = 0; i < n_nets; i++) {
++					struct wnet *w = &nets[i];
++					char ids[200];
++					size_t k = 0;
++					ids[0] = 0;
++					for (uint32_t p = 0; p + 2 <= w->ie_len && k + 24 < sizeof(ids);) {
++						uint8_t id = w->ie[p], il = w->ie[p + 1];
++						if (p + 2 + il > w->ie_len) {
++							break;
++						}
++						if (id == 221 && il >= 4) {
++							k += (size_t)snprintf(ids + k, sizeof(ids) - k, " 221:%02x%02x%02x%02x", w->ie[p + 2],
++							    w->ie[p + 3], w->ie[p + 4], w->ie[p + 5]);
++						} else if (id == 255 && il >= 1) {
++							k += (size_t)snprintf(ids + k, sizeof(ids) - k, " 255.%u", w->ie[p + 2]);
++						} else {
++							k += (size_t)snprintf(ids + k, sizeof(ids) - k, " %u", id);
++						}
++						p += 2u + il;
++					}
++					printf("SWEET A8 WIFI: net '%s' %u MHz %d dBm cap %04x bint %u sec %u ies %u:%s\n", w->ssid,
++					    w->mhz, w->rssi, w->cap, w->bint, w->secure, w->ie_len, ids);
++				}
++			}
++		}
++		wl_publish("on", wl_status);
++		if (auto_join > 0 && !connected && !joining) {
++			auto_join--;
++			join_req = 1;
++		}
++		break;
++	case SIG_ADD_VIF_CFM:
++		if (rd16(sig + 12) != 0) {
++			join_failed("could not create the station interface", rd16(sig + 12));
++		} else {
++			vif_up = 1;
++			if (joining) {
++				send_connect();
++			}
++		}
++		break;
++	case SIG_CONNECT_CFM:
++		if (rd16(sig + 12) != 0) {
++			join_failed("join refused", rd16(sig + 12));
++		}
++		break;
++	case SIG_CONNECT_IND:
++		if (dat_len) {                  /* the association response, when the AP sent one */
++			printf("SWEET A8 WIFI: connect frame %u bytes: fc %02x%02x status %02x%02x aid %02x%02x\n", dat_len,
++			    dat[0], dat[1], dat_len > 27 ? dat[27] : 0, dat_len > 26 ? dat[26] : 0, dat_len > 29 ? dat[29] : 0,
++			    dat_len > 28 ? dat[28] : 0);
++		}
++		if (rd16(sig + 12) == 0x800c && !join_retry && join_idx >= 0) {
++			join_retry = 1;         /* HOST_REQUEST_FAILED: try once more on the same vif */
++			printf("SWEET A8 WIFI: join result 0x800c, retrying once\n");
++			join_t0 = mach_absolute_time();
++			send_connect();
++		} else if (rd16(sig + 12) != 0) {
++			join_failed("join failed", rd16(sig + 12));
++		} else {
++			(void)short_sig(SIG_CONNECT_RES);
++			joining = 0;
++			connected = 1;
++			rx_frames = 0;
++			dh_state = 0;
++			dh_tries = 0;
++			net_note[0] = 0;
++			net_attach();
++			if (a80211_on) {
++				a11_link_post = 1;
++			}
++			snprintf(wl_status, sizeof(wl_status), "connected to %s", join_ssid);
++			printf("SWEET A8 WIFI: %s\n", wl_status);
++			wl_publish("on", wl_status);
++		}
++		break;
++	case 0x230d:                            /* MLME_RECEIVED_FRAME_IND: DHCP/EAPOL come this way (ios92i), Linux
++		                                 * slsi_rx_received_frame_ind passes 802.3 ones to the stack */
++		if (rd16(sig + 12) == 1 && connected) {
++			net_rx(1, dat, dat_len);
++		}
++		break;
++	case SIG_DISCONNECTED_IND:
++		snprintf(wl_status, sizeof(wl_status), "disconnected from %s (reason %u)", join_ssid, rd16(sig + 18));
++		printf("SWEET A8 WIFI: %s\n", wl_status);
++		joining = 0;
++		del_vif();
++		wl_publish("on", wl_status);
++		break;
++	default:
++		break;
++	}
++}
++
++/* Drains one to-host queue: hands each signal to wl_signal and gives the buffers (and chains) back on TH_RFB. */
++static void
++wl_drain(int q)
++{
++	uint8_t r = q_idx(q, 1), w = q_idx(q, 0);
++
++	while (r != w) {
++		uint32_t ref = rd(shm, wl + HC_Q(q) + 4u * r);
++		if (ref >= wl && ref < wl + WL_SIZE - 64) {
++			static uint8_t rxb[8192];
++			uint16_t sbuf = rd16(ref + 10), len = rd16(ref + 12), head = rd16(ref + 14);
++			uint8_t flag = rd8(ref + 4);
++			uint32_t n = 0, c = 0;
++
++			/* Bulk data: this segment's, then any chained segments (Linux hip4_mbulk_to_skb). Beacons in
++			 * MLME_SCAN_IND arrive as a signal-only head with the frame in the chain (0 networks on ios89). */
++			for (uint32_t i = 0; i < len && n < sizeof(rxb); i++) {
++				rxb[n++] = rd8(ref + 20u + head + i);
++			}
++			if ((flag & 0xc0) == 0xc0) {
++				c = rd(shm, ref + 16);
++			}
++			for (int k = 0; k < 16 && c >= wl && c < wl + WL_SIZE - 64; k++) {
++				uint16_t cl = rd16(c + 12), ch = rd16(c + 14);
++				uint32_t next = (rd8(c + 4) & 0x80) ? rd(shm, c + 16) : 0;
++				for (uint32_t i = 0; i < cl && n < sizeof(rxb); i++) {
++					rxb[n++] = rd8(c + 20u + ch + i);
++				}
++				(void)q_put(Q_TH_RFB, c);
++				c = next;
++			}
++			if ((flag & 1) && sbuf >= 4 + 10 && (q == Q_TH_CTRL || rd16(ref + 24) != 0x1300)) {
++				wl_signal(ref + 24, sbuf - 4u, rxb, n);
++			}
++			if (q == Q_TH_DAT) {
++				rx_frames++;
++				if ((flag & 1) && sbuf >= 4 + 14 && rd16(ref + 24) == 0x1300) {
++					if (rx_frames <= 12) {
++						printf("SWEET A8 WIFI: rx %u: dud %u, %u bytes, to %02x:%02x:%02x:%02x:%02x:%02x type %02x%02x, peer %u\n",
++						    rx_frames, rd16(ref + 24 + 12), n, n > 5 ? rxb[0] : 0, n > 5 ? rxb[1] : 0, n > 5 ? rxb[2] : 0,
++						    n > 5 ? rxb[3] : 0, n > 5 ? rxb[4] : 0, n > 5 ? rxb[5] : 0, n > 13 ? rxb[12] : 0, n > 13 ? rxb[13] : 0,
++						    rd16(ref + 24 + 18));
++					}
++					net_rx(rd16(ref + 24 + 12), rxb, n);
++				}
++			}
++			(void)q_put(Q_TH_RFB, ref);
++		}
++		r++;
++		q_set(q, 1, r);
++	}
++}
++
++static int
++wl_cmd(const char *cmd)
++{
++	if (cmd[0] == 's' && cmd[1] == 'c' && cmd[2] == 'a' && cmd[3] == 'n') {
++		scan_req = 1;
++	} else if (cmd[0] == 'o' && cmd[1] == 'n') {
++		scan_req = 1;
++	} else if (cmd[0] == 'j' && cmd[1] == 'o' && cmd[2] == 'i' && cmd[3] == 'n' && cmd[4] == ' ') {
++		int i;
++		for (i = 0; i < 32 && cmd[5 + i] && cmd[5 + i] != '\t' && cmd[5 + i] != '\n'; i++) {
++			join_ssid[i] = cmd[5 + i];
++		}
++		join_ssid[i] = 0;
++		join_req = i > 0;
++	}
++	return 0;
++}
++
++/* Management packets from the core: returns 1 when SM_MSG_START_CFM for WLAN arrived. */
++static int
++mgmt_poll(void)
++{
++	uint32_t r = rd(shm, mgmt_in.ridx) % mgmt_in.num, w = rd(shm, mgmt_in.widx) % mgmt_in.num;
++	int cfm = 0;
++
++	while (r != w) {
++		uint32_t a = rd(shm, mgmt_in.buf + r * 8), b = rd(shm, mgmt_in.buf + r * 8 + 4);
++		printf("SWEET A8 WIFI: mgmt packet %u: %08x %08x\n", r, a, b);
++		if ((a & 0xffffff) == 0x010101) {
++			cfm = 1;                /* channel 1, service WLAN, SM_MSG_START_CFM */
++		}
++		r = (r + 1) % mgmt_in.num;
++	}
++	wl_dsb();
++	wr(shm, mgmt_in.ridx, r);
++	ring_r4(mgmt_in.rbit);
++	return cfm;
++}
++
++static void
++mgmt_send(uint8_t chan, uint8_t a, uint8_t b, uint32_t ref)
++{
++	uint32_t w = rd(shm, mgmt_out.widx) % mgmt_out.num, at = mgmt_out.buf + w * 8;
++
++	wr(shm, at, chan | (uint32_t)a << 8 | (uint32_t)b << 16 | (ref & 0xffu) << 24);
++	wr(shm, at + 4, ref >> 8);
++	wl_dsb();
++	wr(shm, mgmt_out.widx, (w + 1) % mgmt_out.num);
++	ring_r4(mgmt_out.wbit);
++}
++
++/*
++ * ---- en2: the Wi-Fi link as an Ethernet interface for iOS ----
++ * Legacy-model ifnet with the stock ether_* demux/framer, so ARP and IPv4 are XNU's own. Frames go out as
++ * MA_UNITDATA_REQ (IEEE 802.3 frame, peer index 1 = the AP) from the host data pool, and come in as
++ * MA_UNITDATA_IND on TH_DAT (802.3 or A-MSDU). There is no IOKit network family in this kernel, so configd does not
++ * adopt the interface: a small DHCP client here sets the address and default route, and a self-test fetches
++ * http://1.1.1.1/ to prove the path. DNS for apps needs configd (next step).
++ */
++#define TXQ             64
++#define DAT_SLOTS       ((WL_CTL - WL_TX) / WL_CTL_SLOT)
++LCK_GRP_DECLARE(sweet_wl_grp, "sweet_wl");
++LCK_MTX_DECLARE(sweet_wl_txlock, &sweet_wl_grp);
++static mbuf_t txq[TXQ];
++static unsigned txq_w, txq_r, dat_slot;
++static uint16_t host_tag;
++static uint32_t tx_frames, tx_drops, rx_other;
++static uint16_t tx_prio = 0x8000;
++static uint32_t dh_xid;
++static uint64_t dh_t;
++static volatile int net_note_new;
++
++static errno_t
++en_output(ifnet_t ifp, mbuf_t m)
++{
++	int ok = 0;
++
++	(void)ifp;
++	lck_mtx_lock(&sweet_wl_txlock);
++	if (connected && txq_w - txq_r < TXQ) {
++		txq[txq_w++ % TXQ] = m;
++		ok = 1;
++	}
++	lck_mtx_unlock(&sweet_wl_txlock);
++	if (!ok) {
++		tx_drops++;
++		mbuf_freem(m);
++		return 0;
++	}
++	thread_wakeup(&wlbt_chan);
++	return 0;
++}
++
++static errno_t
++en_ioctl(ifnet_t ifp, u_long cmd, void *data)
++{
++	switch (cmd) {
++	case SIOCSIFFLAGS:
++	case SIOCADDMULTI:
++	case SIOCDELMULTI:
++	case SIOCSIFMTU:
++		return 0;
++	case SIOCGIFMEDIA32:
++	case SIOCGIFMEDIA64: {
++		struct ifmediareq *ifmr = data;         /* the fields before ifm_ulist are the same in both forms */
++		/* IO80211's interface list keeps only interfaces whose media is IEEE 802.11 */
++		ifmr->ifm_current = ifmr->ifm_active = (a80211_on ? IFM_IEEE80211 : IFM_ETHER) | IFM_AUTO;
++		ifmr->ifm_mask = 0;
++		ifmr->ifm_status = IFM_AVALID | (connected ? IFM_ACTIVE : 0);
++		ifmr->ifm_count = 0;
++		return 0;
++	}
++	default:
++		return ether_ioctl(ifp, (u_int32_t)cmd, data);
++	}
++}
++
++/* One Ethernet frame as MA_UNITDATA_REQ on FH_DAT; called only from the Wi-Fi thread. */
++static int
++dat_send(const uint8_t *f, uint32_t len)
++{
++	uint32_t m = wl + WL_TX + WL_CTL_SLOT * dat_slot;
++	uint32_t sbuf = ((20u + 4u + 34u + 3u) & ~3u) - 20u;
++	uint32_t dbuf = len + headroom + tailroom;
++	uint8_t s[64];
++
++	if (len < 14 || 20u + sbuf + dbuf > WL_CTL_SLOT) {
++		return E2BIG;
++	}
++	dat_slot = (dat_slot + 1) % DAT_SLOTS;
++	sig_hdr(s, 0x1000, 1);                  /* MA_UNITDATA_REQ on vif 1 */
++	host_tag = (uint16_t)(host_tag + 4);
++	put16(s + 12, host_tag);
++	put16(s + 14, tx_prio);                 /* FAPI_PRIORITY_CONTENTION, or QoS UP0 on odd DHCP tries (experiment) */
++	put16(s + 16, 1);                       /* peer index: the AP */
++	put16(s + 18, 1);                       /* FAPI_DATAUNITDESCRIPTOR_IEEE802_3_FRAME */
++	for (uint32_t o = 0; o < 20u + sbuf + headroom; o += 4) {
++		wr(shm, m + o, 0);
++	}
++	wr8(m + 4, 1 | 4);                      /* SIG | OBOUND */
++	wr8(m + 5, 0);                          /* MBULK_CLASS_FROM_HOST_DAT, AC 0 */
++	wr8(m + 6, 0 | (1 << 3) | (1 << 1));    /* data pool 0, colour: peer 1, vif 1 */
++	wr8(m + 7, 1);
++	wr16(m + 8, (uint16_t)dbuf);
++	wr16(m + 10, (uint16_t)sbuf);
++	wr16(m + 12, (uint16_t)len);
++	wr16(m + 14, (uint16_t)(sbuf + headroom));
++	for (uint32_t i = 0; i < 34; i++) {
++		wr8(m + 24 + i, s[i]);
++	}
++	for (uint32_t i = 0; i < len; i++) {
++		wr8(m + 20 + sbuf + headroom + i, f[i]);
++	}
++	wl_dsb();
++	if (q_put(Q_FH_DAT, m) != 0) {
++		tx_drops++;
++		return ENOSPC;
++	}
++	tx_frames++;
++	if (tx_frames <= 12) {
++		printf("SWEET A8 WIFI: tx %u: %u bytes to %02x:%02x:%02x:%02x:%02x:%02x type %02x%02x, slot %u, FH_DAT w %u r %u\n",
++		    tx_frames, len, f[0], f[1], f[2], f[3], f[4], f[5], f[12], f[13], dat_slot, q_idx(Q_FH_DAT, 0), q_idx(Q_FH_DAT, 1));
++	}
++	return 0;
++}
++
++static void
++net_tx_drain(void)
++{
++	static uint8_t fb[1600];
++
++	for (;;) {
++		mbuf_t m = NULL;
++		lck_mtx_lock(&sweet_wl_txlock);
++		if (txq_r != txq_w) {
++			m = txq[txq_r++ % TXQ];
++		}
++		lck_mtx_unlock(&sweet_wl_txlock);
++		if (!m) {
++			return;
++		}
++		size_t len = mbuf_pkthdr_len(m);
++		if (len <= sizeof(fb) && mbuf_copydata(m, 0, len, fb) == 0) {
++			struct ifnet_stat_increment_param st = { 0 };
++			if (dat_send(fb, (uint32_t)len) == 0) {
++				st.packets_out = 1;
++				st.bytes_out = (u_int32_t)len;
++			} else {
++				st.errors_out = 1;
++			}
++			ifnet_stat_increment(wl_ifp, &st);
++		}
++		mbuf_freem(m);
++	}
++}
++
++static uint16_t
++ip_sum(const uint8_t *p, int n)
++{
++	uint32_t s = 0;
++
++	for (int i = 0; i + 1 < n; i += 2) {
++		s += (uint32_t)p[i] << 8 | p[i + 1];
++	}
++	while (s >> 16) {
++		s = (s & 0xffff) + (s >> 16);
++	}
++	return (uint16_t)~s;
++}
++
++static void
++dhcp_send(int type)
++{
++	uint8_t f[14 + 20 + 8 + 300];
++	uint8_t *ip = f + 14, *u = ip + 20, *b = u + 8, *o = b + 240;
++	uint16_t s;
++
++	memset(f, 0, sizeof(f));
++	memset(f, 0xff, 6);
++	memcpy(f + 6, wl_mac, 6);
++	f[12] = 0x08;
++	ip[0] = 0x45;
++	ip[2] = (uint8_t)((20 + 8 + 300) >> 8);
++	ip[3] = (uint8_t)(20 + 8 + 300);
++	ip[8] = 64;
++	ip[9] = 17;
++	memset(ip + 16, 0xff, 4);
++	s = ip_sum(ip, 20);
++	ip[10] = (uint8_t)(s >> 8);
++	ip[11] = (uint8_t)s;
++	u[1] = 68;
++	u[3] = 67;
++	u[4] = (uint8_t)((8 + 300) >> 8);
++	u[5] = (uint8_t)(8 + 300);
++	b[0] = 1;                               /* BOOTREQUEST, Ethernet, 6-byte address */
++	b[1] = 1;
++	b[2] = 6;
++	memcpy(b + 4, &dh_xid, 4);
++	b[10] = 0x80;                           /* broadcast the reply: no address yet */
++	memcpy(b + 28, wl_mac, 6);
++	b[236] = 0x63; b[237] = 0x82; b[238] = 0x53; b[239] = 0x63;
++	*o++ = 53; *o++ = 1; *o++ = (uint8_t)type;
++	*o++ = 61; *o++ = 7; *o++ = 1; memcpy(o, wl_mac, 6); o += 6;
++	if (type == 3) {
++		*o++ = 50; *o++ = 4; memcpy(o, dh_ip, 4); o += 4;
++		*o++ = 54; *o++ = 4; memcpy(o, dh_srv, 4); o += 4;
++	}
++	*o++ = 12; *o++ = 6; memcpy(o, "iPhone", 6); o += 6;
++	*o++ = 55; *o++ = 3; *o++ = 1; *o++ = 3; *o++ = 6;
++	*o++ = 255;
++	(void)dat_send(f, sizeof(f));
++	dh_t = mach_absolute_time();
++}
++
++static void
++dhcp_rx(const uint8_t *ip, uint32_t n)
++{
++	uint32_t ihl = (ip[0] & 15u) * 4u;
++	const uint8_t *b;
++	int type = 0;
++	uint8_t mask[4] = { 255, 255, 255, 0 }, gw[4] = { 0 }, dns[4] = { 0 }, srv[4] = { 0 };
++
++	if (n < ihl + 8 + 240 || ip[ihl + 3] != 68) {
++		return;
++	}
++	b = ip + ihl + 8;
++	if (b[0] != 2 || memcmp(b + 4, &dh_xid, 4) != 0 || b[236] != 0x63 || b[239] != 0x63) {
++		return;
++	}
++	for (uint32_t p = 240; p + 2 <= n - ihl - 8 && b[p] != 255;) {
++		uint8_t c = b[p], l = b[p + 1];
++		if (c == 0) {
++			p++;
++			continue;
++		}
++		if (p + 2 + l > n - ihl - 8) {
++			break;
++		}
++		if (c == 53 && l >= 1) {
++			type = b[p + 2];
++		} else if (c == 1 && l >= 4) {
++			memcpy(mask, b + p + 2, 4);
++		} else if (c == 3 && l >= 4) {
++			memcpy(gw, b + p + 2, 4);
++		} else if (c == 6 && l >= 4) {
++			memcpy(dns, b + p + 2, 4);
++		} else if (c == 54 && l >= 4) {
++			memcpy(srv, b + p + 2, 4);
++		}
++		p += 2u + l;
++	}
++	printf("SWEET A8 WIFI: DHCP message %d: %u.%u.%u.%u\n", type, b[16], b[17], b[18], b[19]);
++	if (type == 2 && dh_state == 1) {
++		memcpy(dh_ip, b + 16, 4);
++		memcpy(dh_srv, srv, 4);
++		dh_state = 2;
++		dhcp_send(3);
++	} else if (type == 5 && dh_state == 2) {
++		memcpy(dh_ip, b + 16, 4);
++		memcpy(dh_mask, mask, 4);
++		memcpy(dh_gw, gw, 4);
++		memcpy(dh_dns, dns, 4);
++		dh_state = 3;
++	} else if (type == 6) {
++		dh_state = 0;                   /* NAK: start over */
++	}
++}
++
++/* One received Ethernet frame (12 address bytes + type/payload): DHCP replies are ours, the rest goes to XNU. */
++static void
++net_deliver(const uint8_t *addrs, const uint8_t *rest, uint32_t rlen)
++{
++	mbuf_t m = NULL;
++	uint32_t len = 12 + rlen;
++
++	if (rlen >= 2 + 20 + 8 && rest[0] == 0x08 && rest[1] == 0x00 && rest[2 + 9] == 17 &&
++	    rlen >= 2u + (rest[2] & 15u) * 4u + 8u && rest[2 + ((rest[2] & 15) * 4) + 3] == 68) {
++		dhcp_rx(rest + 2, rlen - 2);
++		return;
++	}
++	if (!wl_ifp || len < 14 || len > 2000 || mbuf_getpacket(MBUF_DONTWAIT, &m) != 0) {
++		return;
++	}
++	if (mbuf_maxlen(m) < len) {
++		mbuf_freem(m);
++		return;
++	}
++	memcpy(mbuf_data(m), addrs, 12);
++	memcpy((uint8_t *)mbuf_data(m) + 12, rest, rlen);
++	mbuf_setlen(m, len);
++	mbuf_pkthdr_setlen(m, len);
++	mbuf_pkthdr_setrcvif(m, wl_ifp);
++	mbuf_pkthdr_setheader(m, mbuf_data(m));
++	mbuf_setdata(m, (uint8_t *)mbuf_data(m) + 14, len - 14);
++	mbuf_pkthdr_adjustlen(m, -14);
++	struct ifnet_stat_increment_param st = { 0 };
++	st.packets_in = 1;
++	st.bytes_in = len;
++	ifnet_input(wl_ifp, m, &st);
++}
++
++static void
++net_rx(uint16_t dud, const uint8_t *f, uint32_t n)
++{
++	if (dud == 1 && n >= 14) {                      /* IEEE 802.3 frame */
++		net_deliver(f, f + 12, n - 12);
++	} else if (dud == 3) {                          /* A-MSDU: DA SA len | LLC/SNAP type payload | pad to 4 */
++		for (uint32_t p = 0; p + 14 <= n;) {
++			uint32_t ml = (uint32_t)f[p + 12] << 8 | f[p + 13];
++			if (ml < 8 || p + 14 + ml > n) {
++				break;
++			}
++			net_deliver(f + p, f + p + 14 + 6, ml - 6);
++			p += (14 + ml + 3) & ~3u;
++		}
++	} else {
++		rx_other++;
++	}
++}
++
++static void
++net_attach(void)
++{
++	static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++	struct ifnet_init_eparams p;
++	struct sockaddr_dl sdl;
++	errno_t e;
++
++	if (wl_ifp) {
++		ifnet_set_flags(wl_ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
++		return;
++	}
++	memset(&p, 0, sizeof(p));
++	p.ver = IFNET_INIT_CURRENT_VERSION;
++	p.len = sizeof(p);
++	p.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
++	p.uniqueid = "sweet-a8-wlan";
++	p.uniqueid_len = 13;
++	p.name = "en";
++	p.unit = 2;
++	p.family = IFNET_FAMILY_ETHERNET;
++	p.type = IFT_ETHER;
++	p.output = en_output;
++	p.demux = ether_demux;
++	p.add_proto = ether_add_proto;
++	p.del_proto = ether_del_proto;
++	p.check_multi = ether_check_multi;
++	p.framer_extended = ether_frameout_extended;
++	p.ioctl = en_ioctl;
++	p.broadcast_addr = bcast;
++	p.broadcast_len = 6;
++	e = ifnet_allocate_extended(&p, &wl_ifp);
++	if (e) {
++		printf("SWEET A8 WIFI: ifnet_allocate_extended: %d\n", e);
++		wl_ifp = NULL;
++		return;
++	}
++	ifnet_set_mtu(wl_ifp, 1500);
++	ifnet_set_hdrlen(wl_ifp, 14);
++	ifnet_set_addrlen(wl_ifp, 6);
++	ifnet_set_baudrate(wl_ifp, 72000000);
++	ifnet_set_flags(wl_ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST | IFF_UP | IFF_RUNNING, 0xffff);
++	memset(&sdl, 0, sizeof(sdl));
++	sdl.sdl_len = sizeof(sdl);
++	sdl.sdl_family = AF_LINK;
++	sdl.sdl_type = IFT_ETHER;
++	sdl.sdl_alen = 6;
++	memcpy(LLADDR(&sdl), wl_mac, 6);
++	e = ifnet_attach(wl_ifp, &sdl);
++	printf("SWEET A8 WIFI: en2 attach %d, inet plumb %d\n", e, e ? -1 : proto_plumb(PF_INET, wl_ifp));
++}
++
++static void
++sin_set(struct sockaddr_in *s, const uint8_t *a)
++{
++	memset(s, 0, sizeof(*s));
++	s->sin_len = sizeof(*s);
++	s->sin_family = AF_INET;
++	if (a) {
++		memcpy(&s->sin_addr, a, 4);
++	}
++}
++
++static void
++net_test(void *arg, wait_result_t w)
++{
++	static const uint8_t one[4] = { 1, 1, 1, 1 };
++	static const char req[] = "GET / HTTP/1.0\r\nHost: one.one.one.one\r\n\r\n";
++	struct sockaddr_in sa;
++	struct timeval tv = { 15, 0 };
++	socket_t so = NULL;
++	char line[48] = "";
++	errno_t e;
++
++	(void)arg;
++	(void)w;
++	sin_set(&sa, one);
++	sa.sin_port = htons(80);
++	e = sock_socket(PF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, NULL, &so);
++	if (e == 0) {
++		(void)sock_setsockopt(so, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++		(void)sock_setsockopt(so, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++		e = sock_connect(so, (struct sockaddr *)&sa, 0);
++		if (e == 0) {
++			struct iovec iov = { (void *)(uintptr_t)req, sizeof(req) - 1 };
++			struct msghdr mh;
++			size_t got = 0;
++			memset(&mh, 0, sizeof(mh));
++			mh.msg_iov = &iov;
++			mh.msg_iovlen = 1;
++			e = sock_send(so, &mh, 0, &got);
++			if (e == 0) {
++				iov.iov_base = line;
++				iov.iov_len = sizeof(line) - 1;
++				e = sock_receive(so, &mh, MSG_WAITALL, &got);
++				line[got < sizeof(line) ? got : sizeof(line) - 1] = 0;
++				for (char *c = line; *c; c++) {
++					if (*c == '\r' || *c == '\n') {
++						*c = 0;
++						break;
++					}
++				}
++				if (got > 0) {
++					e = 0;
++				}
++			}
++		}
++		sock_close(so);
++	}
++	if (e == 0 && line[0]) {
++		snprintf(net_note, sizeof(net_note), "internet works (1.1.1.1 answered %s)", line);
++	} else {
++		snprintf(net_note, sizeof(net_note), "internet test failed (error %d)", e);
++	}
++	printf("SWEET A8 WIFI: %s\n", net_note);
++	net_note_new = 1;
++	thread_wakeup(&wlbt_chan);
++}
++
++static void
++net_config(void)
++{
++	struct ifaliasreq ifra;
++	struct sockaddr_in dst, gw, msk;
++	uint8_t bc[4];
++	socket_t so = NULL;
++	errno_t e, er = -1;
++	thread_t t;
++
++	memset(&ifra, 0, sizeof(ifra));
++	strlcpy(ifra.ifra_name, "en2", sizeof(ifra.ifra_name));
++	for (int i = 0; i < 4; i++) {
++		bc[i] = (uint8_t)(dh_ip[i] | ~dh_mask[i]);
++	}
++	sin_set((struct sockaddr_in *)&ifra.ifra_addr, dh_ip);
++	sin_set((struct sockaddr_in *)&ifra.ifra_broadaddr, bc);
++	sin_set((struct sockaddr_in *)&ifra.ifra_mask, dh_mask);
++	e = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
++	if (e == 0) {
++		e = sock_ioctl(so, SIOCAIFADDR, &ifra);
++		sock_close(so);
++	}
++	if (e == 0 && (dh_gw[0] | dh_gw[1] | dh_gw[2] | dh_gw[3])) {
++		sin_set(&dst, NULL);
++		sin_set(&gw, dh_gw);
++		sin_set(&msk, NULL);
++		er = rtrequest(RTM_ADD, (struct sockaddr *)&dst, (struct sockaddr *)&gw, (struct sockaddr *)&msk,
++		    RTF_UP | RTF_GATEWAY | RTF_STATIC, NULL);
++	}
++	snprintf(net_note, sizeof(net_note), "IP %u.%u.%u.%u, router %u.%u.%u.%u%s", dh_ip[0], dh_ip[1], dh_ip[2], dh_ip[3],
++	    dh_gw[0], dh_gw[1], dh_gw[2], dh_gw[3], e ? " (address not set)" : er ? " (no default route)" : ", testing...");
++	printf("SWEET A8 WIFI: DHCP bound: %s; address %d route %d; DNS %u.%u.%u.%u\n", net_note, e, er, dh_dns[0], dh_dns[1],
++	    dh_dns[2], dh_dns[3]);
++	net_note_new = 1;
++	if (e == 0 && kernel_thread_start(net_test, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++
++/* Called every loop pass while associated. */
++static void
++net_tick(uint64_t now, uint64_t lim3)
++{
++	net_tx_drain();
++	if (dh_state == 0 || ((dh_state == 1 || dh_state == 2) && mach_absolute_time() - dh_t > lim3)) {
++		if (dh_tries++ >= 10) {
++			dh_state = 5;
++			snprintf(net_note, sizeof(net_note), "no address from the router (DHCP got no answer)");
++			net_note_new = 1;
++			return;
++		}
++		tx_prio = (dh_tries & 1) ? 0x8000 : 0;   /* try 1 contention, 2 UP0, 3 contention, ... */
++		printf("SWEET A8 WIFI: DHCP try %d, priority %#x, %u in / %u out so far\n", dh_tries, tx_prio, rx_frames, tx_frames);
++		dh_xid = (uint32_t)mach_absolute_time() ^ 0x5a3c0000u;
++		dh_state = 1;
++		dhcp_send(1);
++	} else if (dh_state == 3) {
++		dh_state = 4;
++		net_config();
++	}
++}
++
++static void
++put_cfg(uint32_t at, uint16_t ver, uint32_t mib_sz)
++{
++	wr(shm, at + 0, 0xcaba0401u);
++	wr(shm, at + 4, ver | (120u << 16));
++	wr(shm, at + 28, 64u << 24);            /* host_cache_line */
++	wr(shm, at + 32, wl + WL_TX);
++	wr(shm, at + 36, WL_TX_SIZE);
++	wr(shm, at + 40, wl + WL_RX);
++	wr(shm, at + 44, WL_RX_SIZE);
++	wr(shm, at + 48, mib_sz ? wl + WL_MIB : 0);
++	wr(shm, at + 52, mib_sz);
++	wr(shm, at + 64, FH_INT | (TH_INT << 8));
++	wr(shm, at + 68, wl + HC_SCBRD);
++	wr(shm, at + 72, 6u | (256u << 16));
++	wr(shm, at + 76, 1u);
++	for (int i = 0; i < 6; i++) {
++		wr(shm, at + 80 + 4u * (uint32_t)i, wl + HC_Q(i));
++	}
++}
++
++/*
++ * ---- Bluetooth, stage 1: the BT service on the same core, HCI over shared memory, device discovery ----
++ * Facts from Samsung's GPL scsc_bt driver (scsc_bt_module.c slsi_sm_bt_service_start/setup_bhcs, scsc_shm.c
++ * scsc_bt_shm_init/h4 write/read, include/scsc/api/bhcs.h, bsmhcp.h; Exynos7885-Dev lineage-18.1), no code copied:
++ *   service start: mgmt packet {chan 1, service 2 (BT), SM_MSG_START_REQ, ref of the BHCS}; confirm 0x010201.
++ *   BHCS v2 {version, protocol ref, protocol length, config ref, config length, LAP, UAP (u8), NAP (u16 @26)}; config =
++ *   the phone's mx140_bt.hcf as is (boot blob SweetBTHCF).
++ *   BSMHCP_PROTOCOL (0x165c0 bytes, 32-aligned): header magic = (1024 | 258 | 0x2aa0 << 15) ^ size; interrupt bit
++ *   numbers at +0x04 (AP->M4), +0x14/+0x16 (AP->R4 bg/fg), +0x18/+0x1a (R4->AP bg/fg), +0xbc/+0xbe (info);
++ *   HCI command ring (8 x {u16 len, 258 bytes}) at 0x100, write index +0x24 (ours), read +0x44 (firmware's); after a
++ *   write, ring the bg bit. Event ring (32 x {u16 len, u16 handle, u16 type, 258 bytes}) at 0xa2c0, write +0x48
++ *   (firmware's), read +0x28 (ours, then ring bg). Commands and events are HCI packets without the H4 type byte.
++ * kern.sweet_bt: "on" starts the service, "scan" runs 10 s of classic inquiry (extended results: names from EIR)
++ * plus LE scanning; the list is "dev <addr>\t<name>\t<rssi>\t0\t0". Pairing and audio are later stages.
++ */
++#define BT_PROTO_SIZE   0x165c0u
++#define BT_MAGIC        ((1024u | 258u | (0x2aa0u << 15)) ^ BT_PROTO_SIZE)
++#define BT_CMD_RING     0x100u
++#define BT_CMD_TD       260u
++#define BT_EVT_RING     0xa2c0u
++#define BT_EVT_TD       264u
++#define BT_FH_BG        6               /* from-host bits after the mxconf streams (0-4) and WLAN (5) */
++#define BT_FH_FG        7
++#define BT_FH_INFO      8
++#define BT_TH_BG        8               /* to-host bits after the mxconf streams (0-6) and WLAN (7); we poll */
++#define BT_TH_FG        9
++#define BT_TH_INFO      10
++#define BT_MAXDEV       24
++
++static uint32_t bt_proto;               /* shared-memory offset of BSMHCP_PROTOCOL, 0 = not started */
++static volatile int bt_want, bt_scan_req;
++static int bt_on, bt_scanning, bt_le;
++static uint64_t bt_scan_t0;
++static uint8_t bt_addr[6];
++static uint32_t bt_events;
++static struct {
++	uint8_t a[6];
++	int8_t rssi;
++	char name[40];
++	uint8_t le;             /* seen only as an LE advertiser (no classic paging data) */
++	uint8_t psrm;           /* page scan repetition mode, from the inquiry result */
++	uint16_t clkoff;        /* clock offset | 0x8000 when known */
++	uint8_t name_asked;
++	uint8_t paired, haskey, connected;
++	uint8_t key[16];        /* BR/EDR link key (kept for this boot only) */
++	uint16_t handle;
++} bt_dev[BT_MAXDEV];
++static int bt_ndev;
++static char bt_status[160];
++/* pair / connect / disconnect / forget: asked from the sysctl thread, done in the radio thread */
++static volatile int bt_req_op;          /* 1 pair, 2 connect, 3 disconnect, 4 forget */
++static uint8_t bt_req_addr[6];          /* HCI order (little-endian) */
++static int bt_pairing = -1;             /* device being paired (authentication asked once connected) */
++static int bt_name_dev = -1;            /* remote name request outstanding for this device */
++static uint64_t bt_name_t0;
++
++static void
++bt_publish(const char *word, const char *detail)
++{
++	static char text[BT_MAXDEV * 72 + 200];
++	int n = snprintf(text, sizeof(text), "state %s %s\n", word, detail);
++
++	for (int i = 0; i < bt_ndev && n < (int)sizeof(text) - 80; i++) {
++		const uint8_t *a = bt_dev[i].a;          /* HCI order: little-endian */
++		n += snprintf(text + n, sizeof(text) - (size_t)n, "dev %02X:%02X:%02X:%02X:%02X:%02X\t%s\t%d\t%d\t%d\n", a[5], a[4],
++		    a[3], a[2], a[1], a[0], bt_dev[i].name[0] ? bt_dev[i].name : "(no name)", bt_dev[i].rssi,
++		    bt_dev[i].paired, bt_dev[i].connected);
++	}
++	sweet_a8net_publish(1, text);
++}
++
++static void
++bt_cmd_send(uint16_t op, const uint8_t *p, uint8_t n)
++{
++	uint32_t w = rd(shm, bt_proto + 0x24) % 8, r = rd(shm, bt_proto + 0x44) % 8, td;
++
++	if ((w + 1) % 8 == r) {
++		printf("SWEET A8 BT: command ring full, %#x dropped\n", op);
++		return;
++	}
++	td = bt_proto + BT_CMD_RING + w * BT_CMD_TD;
++	wr8(td + 2, (uint8_t)op);
++	wr8(td + 3, (uint8_t)(op >> 8));
++	wr8(td + 4, n);
++	for (uint8_t i = 0; i < n; i++) {
++		wr8(td + 5 + i, p[i]);
++	}
++	wr16(td, (uint16_t)(3u + n));
++	wl_dsb();
++	wr(shm, bt_proto + 0x24, (w + 1) % 8);
++	ring_r4(BT_FH_BG);
++}
++
++/* EIR / LE advertising data: the (shortened or complete) local name */
++static void
++bt_name_from(const uint8_t *d, uint32_t len, char *out, size_t outsz)
++{
++	for (uint32_t i = 0; i + 1 < len && d[i] != 0; i += 1u + d[i]) {
++		uint8_t l = d[i], t = d[i + 1];
++		if ((t == 0x08 || t == 0x09) && l >= 2 && i + 1 + l <= len) {
++			size_t k = MIN((size_t)(l - 1), outsz - 1);
++			for (size_t j = 0; j < k; j++) {
++				char c = (char)d[i + 2 + j];
++				out[j] = (c == '\t' || c == '\n' || (unsigned char)c < 0x20) ? ' ' : c;
++			}
++			out[k] = 0;
++			if (t == 0x09) {
++				return;
++			}
++		}
++	}
++}
++
++static int
++bt_find(const uint8_t *a)
++{
++	for (int i = 0; i < bt_ndev; i++) {
++		if (memcmp(bt_dev[i].a, a, 6) == 0) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++static int
++bt_found(const uint8_t *a, int8_t rssi, const uint8_t *eir, uint32_t eirlen)
++{
++	int i = bt_find(a);
++
++	if (i < 0) {
++		i = bt_ndev;
++		if (bt_ndev == BT_MAXDEV) {
++			return -1;
++		}
++		bzero(&bt_dev[i], sizeof(bt_dev[i]));
++		memcpy(bt_dev[i].a, a, 6);
++		bt_ndev++;
++	}
++	bt_dev[i].rssi = rssi;
++	if (eir != NULL && eirlen > 0) {
++		bt_name_from(eir, eirlen, bt_dev[i].name, sizeof(bt_dev[i].name));
++	}
++	return i;
++}
++
++/* A new scan: forget what was only seen, keep paired and connected devices (and their keys). */
++static void
++bt_scan_reset(void)
++{
++	int k = 0;
++
++	for (int i = 0; i < bt_ndev; i++) {
++		if (bt_dev[i].paired || bt_dev[i].connected || bt_dev[i].haskey) {
++			if (k != i) {
++				bt_dev[k] = bt_dev[i];
++			}
++			bt_dev[k].name_asked = 0;
++			k++;
++		}
++	}
++	bt_ndev = k;
++	bt_name_dev = -1;
++}
++
++/* A command whose parameters start with a BD_ADDR (HCI order) */
++static void
++bt_cmd_addr(uint16_t op, const uint8_t *a, const uint8_t *more, uint8_t nmore)
++{
++	uint8_t p[32];
++
++	memcpy(p, a, 6);
++	if (nmore > 0) {
++		memcpy(p + 6, more, nmore);
++	}
++	bt_cmd_send(op, p, (uint8_t)(6 + nmore));
++}
++
++static void
++bt_cmd_handle(uint16_t op, uint16_t h, const uint8_t *more, uint8_t nmore)
++{
++	uint8_t p[8] = { (uint8_t)h, (uint8_t)(h >> 8) };
++
++	if (nmore > 0) {
++		memcpy(p + 2, more, nmore);
++	}
++	bt_cmd_send(op, p, (uint8_t)(2 + nmore));
++}
++
++static int
++bt_by_handle(uint16_t h)
++{
++	for (int i = 0; i < bt_ndev; i++) {
++		if (bt_dev[i].connected && bt_dev[i].handle == h) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++static void
++bt_say(const char *what, int i)
++{
++	const char *nm = (i >= 0 && bt_dev[i].name[0]) ? bt_dev[i].name : "device";
++	char w[sizeof(bt_status)];
++
++	strlcpy(w, what, sizeof(w));                    /* `what` is often bt_status itself */
++	snprintf(bt_status, sizeof(bt_status), "%s: %s", nm, w);
++	printf("SWEET A8 BT: %s\n", bt_status);
++	bt_publish("on", bt_status);
++}
++
++/* Page the device (Create Connection); pairing, if asked, follows on Connection Complete. */
++static void
++bt_page(int i)
++{
++	uint8_t more[7] = { 0x18, 0xcc,                         /* DM1 DH1 DM3 DH3 DM5 DH5 */
++		                bt_dev[i].psrm, 0,
++		                (uint8_t)bt_dev[i].clkoff, (uint8_t)(bt_dev[i].clkoff >> 8), 1 };       /* role switch allowed */
++
++	if (bt_scanning) {
++		bt_cmd_send(0x0402, NULL, 0);           /* Inquiry Cancel: paging works badly while inquiring */
++	}
++	bt_cmd_addr(0x0405, bt_dev[i].a, more, 7);
++	bt_say("connecting...", i);
++}
++
++static void
++bt_event(const uint8_t *e, uint32_t n)
++{
++	uint8_t code = e[0];
++
++	if (n < 2) {
++		return;
++	}
++	/* the first 40 events, then every event that is not a scan result (connections and pairing in full) */
++	if (bt_events++ < 40 || (code != 0x02 && code != 0x22 && code != 0x2f && code != 0x3e && code != 0x13)) {
++		printf("SWEET A8 BT: event %#x (%u bytes) %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", code, n,
++		    n > 2 ? e[2] : 0, n > 3 ? e[3] : 0, n > 4 ? e[4] : 0, n > 5 ? e[5] : 0, n > 6 ? e[6] : 0, n > 7 ? e[7] : 0,
++		    n > 8 ? e[8] : 0, n > 9 ? e[9] : 0, n > 10 ? e[10] : 0, n > 11 ? e[11] : 0);
++	}
++	if (code == 0x0e && n >= 6) {                   /* Command Complete: ncmd, opcode, status, ... */
++		uint16_t op = (uint16_t)(e[3] | e[4] << 8);
++		if (op == 0x1009 && e[5] == 0 && n >= 12) {     /* Read BD_ADDR */
++			memcpy(bt_addr, e + 6, 6);
++		}
++		if (op == 0x0c03) {
++			bt_on = 1;
++			snprintf(bt_status, sizeof(bt_status), "Bluetooth on (controller reset %s)", e[5] ? "failed" : "OK");
++			bt_publish("on", bt_status);
++		}
++		if (op == 0x1009) {
++			snprintf(bt_status, sizeof(bt_status), "Bluetooth on, address %02X:%02X:%02X:%02X:%02X:%02X", bt_addr[5],
++			    bt_addr[4], bt_addr[3], bt_addr[2], bt_addr[1], bt_addr[0]);
++			bt_publish("on", bt_status);
++		}
++		if (op == 0x200b && e[5] == 0) {                /* LE scan parameters set: start it */
++			static const uint8_t en[2] = { 1, 1 };  /* enable, filter duplicates */
++			bt_cmd_send(0x200c, en, 2);
++			bt_le = 1;
++		}
++	} else if (code == 0x0f && n >= 6 && e[2] != 0) {       /* Command Status with an error */
++		uint16_t op = (uint16_t)(e[4] | e[5] << 8);
++		printf("SWEET A8 BT: command %#x refused, status %#x\n", op, e[2]);
++		if (op == 0x0405 && bt_pairing >= 0) {
++			bt_say("could not connect (refused by the radio)", bt_pairing);
++			bt_pairing = -1;
++		} else if (op == 0x0419) {
++			bt_name_dev = -1;
++		}
++	} else if (code == 0x02 && n >= 3) {            /* Inquiry Result: fields as arrays of e[2] entries */
++		uint32_t cnt = e[2];
++		for (uint32_t k = 0; k < cnt && 3 + 14 * cnt <= n; k++) {
++			int i = bt_found(e + 3 + 6 * k, 0, NULL, 0);
++			if (i >= 0) {
++				/* addrs 6, psrm 1, reserved 2, class 3, clock offset 2 (each times cnt) */
++				const uint8_t *c = e + 3 + 12 * cnt + 2 * k;
++				bt_dev[i].le = 0;
++				bt_dev[i].psrm = e[3 + 6 * cnt + k];
++				bt_dev[i].clkoff = (uint16_t)((c[0] | c[1] << 8) | 0x8000);
++			}
++		}
++		bt_publish("on", bt_status);
++	} else if ((code == 0x22 || code == 0x2f) && n >= 17) { /* with RSSI / extended: addr 3, psrm 9, cod 11, clk 14, rssi 16, EIR 17 */
++		int i = bt_found(e + 3, (int8_t)e[16], code == 0x2f ? e + 17 : NULL, code == 0x2f ? n - 17 : 0);
++		if (i >= 0) {
++			bt_dev[i].le = 0;
++			bt_dev[i].psrm = e[9];
++			bt_dev[i].clkoff = (uint16_t)((e[14] | e[15] << 8) | 0x8000);
++		}
++		bt_publish("on", bt_status);
++	} else if (code == 0x07 && n >= 9) {            /* Remote Name Request Complete: status, addr, name[248] */
++		int i = bt_find(e + 3);
++		if (i >= 0 && e[2] == 0) {
++			uint32_t k = 0;
++			for (; k < sizeof(bt_dev[i].name) - 1 && 9 + k < n && e[9 + k] != 0; k++) {
++				char ch = (char)e[9 + k];
++				bt_dev[i].name[k] = ((unsigned char)ch < 0x20) ? ' ' : ch;
++			}
++			bt_dev[i].name[k] = 0;
++		}
++		bt_name_dev = -1;
++		bt_publish("on", bt_status);
++	} else if (code == 0x03 && n >= 12) {           /* Connection Complete: status, handle, addr, link type */
++		int i = bt_find(e + 5);
++		if (i >= 0) {
++			if (e[2] == 0) {
++				bt_dev[i].connected = 1;
++				bt_dev[i].handle = (uint16_t)((e[3] | e[4] << 8) & 0xfff);
++				if (bt_pairing == i || !bt_dev[i].haskey) {
++					bt_cmd_handle(0x0411, bt_dev[i].handle, NULL, 0);      /* Authentication Requested */
++					bt_say("connected, pairing...", i);
++				} else {
++					bt_say("connected", i);
++				}
++			} else {
++				snprintf(bt_status, sizeof(bt_status), "could not connect (error %#x)", e[2]);
++				bt_say(bt_status, i);
++				if (bt_pairing == i) {
++					bt_pairing = -1;
++				}
++			}
++		}
++	} else if (code == 0x04 && n >= 11) {           /* Connection Request: accept known devices, stay peripheral */
++		int i = bt_find(e + 2);
++		uint8_t role = 1;
++		if (i >= 0 && (bt_dev[i].paired || bt_dev[i].haskey)) {
++			bt_cmd_addr(0x0409, e + 2, &role, 1);
++		} else {
++			uint8_t why = 0x0f;                     /* unacceptable BD_ADDR */
++			bt_cmd_addr(0x040a, e + 2, &why, 1);
++		}
++	} else if (code == 0x31 && n >= 8) {            /* IO Capability Request: no display, no keyboard, bonding */
++		static const uint8_t cap[3] = { 3, 0, 0x02 };
++		bt_cmd_addr(0x042b, e + 2, cap, 3);
++	} else if (code == 0x33 && n >= 8) {            /* User Confirmation Request: Just Works, accept */
++		bt_cmd_addr(0x042c, e + 2, NULL, 0);
++	} else if (code == 0x16 && n >= 8) {            /* PIN Code Request (legacy pairing): 0000 */
++		uint8_t pin[17] = { 4, '0', '0', '0', '0' };
++		bt_cmd_addr(0x040d, e + 2, pin, 17);
++	} else if (code == 0x17 && n >= 8) {            /* Link Key Request */
++		int i = bt_find(e + 2);
++		if (i >= 0 && bt_dev[i].haskey) {
++			bt_cmd_addr(0x040b, e + 2, bt_dev[i].key, 16);
++		} else {
++			bt_cmd_addr(0x040c, e + 2, NULL, 0);
++		}
++	} else if (code == 0x18 && n >= 24) {           /* Link Key Notification: addr, key[16], type */
++		int i = bt_find(e + 2);
++		if (i >= 0) {
++			memcpy(bt_dev[i].key, e + 8, 16);
++			bt_dev[i].haskey = 1;
++			bt_dev[i].paired = 1;
++		}
++	} else if (code == 0x06 && n >= 5) {            /* Authentication Complete: status, handle */
++		int i = bt_by_handle((uint16_t)((e[3] | e[4] << 8) & 0xfff));
++		if (i >= 0) {
++			if (e[2] == 0) {
++				static const uint8_t on = 1;
++				bt_dev[i].paired = 1;
++				bt_cmd_handle(0x0413, bt_dev[i].handle, &on, 1);       /* Set Connection Encryption */
++				bt_say("paired", i);
++			} else {
++				snprintf(bt_status, sizeof(bt_status), "pairing failed (error %#x)", e[2]);
++				bt_say(bt_status, i);
++				if (e[2] == 0x06) {                     /* PIN or key missing: the device forgot us */
++					bt_dev[i].haskey = 0;
++					bt_dev[i].paired = 0;
++				}
++			}
++			if (bt_pairing == i) {
++				bt_pairing = -1;
++			}
++		}
++	} else if (code == 0x08 && n >= 6) {            /* Encryption Change */
++		int i = bt_by_handle((uint16_t)((e[3] | e[4] << 8) & 0xfff));
++		if (i >= 0 && e[2] == 0 && e[5]) {
++			bt_say("paired and connected (encrypted)", i);
++		}
++	} else if (code == 0x05 && n >= 6) {            /* Disconnection Complete: status, handle, reason */
++		int i = bt_by_handle((uint16_t)((e[3] | e[4] << 8) & 0xfff));
++		if (i >= 0 && e[2] == 0) {
++			bt_dev[i].connected = 0;
++			snprintf(bt_status, sizeof(bt_status), "disconnected (reason %#x)", e[5]);
++			bt_say(bt_status, i);
++		}
++	} else if (code == 0x01) {                      /* Inquiry Complete */
++		snprintf(bt_status, sizeof(bt_status), "scan done: %d devices", bt_ndev);
++		bt_publish("on", bt_status);
++	} else if (code == 0x3e && n >= 4 && e[2] == 0x02) {    /* LE Advertising Report(s) */
++		uint32_t at = 4;
++		for (uint32_t k = 0; k < e[3] && at + 9 <= n; k++) {
++			uint32_t dl = e[at + 8];
++			if (at + 9 + dl + 1 > n) {
++				break;
++			}
++			int i = bt_found(e + at + 2, (int8_t)e[at + 9 + dl], e + at + 9, dl);
++			if (i >= 0 && bt_dev[i].clkoff == 0) {
++				bt_dev[i].le = 1;               /* never seen by the classic inquiry */
++			}
++			at += 10 + dl;
++		}
++		bt_publish("on", bt_status);
++	}
++}
++
++static void
++bt_poll(void)
++{
++	uint32_t r = rd(shm, bt_proto + 0x28) % 32, w = rd(shm, bt_proto + 0x48) % 32, start = r;
++	uint8_t e[260];
++
++	while (r != w) {
++		uint32_t td = bt_proto + BT_EVT_RING + r * BT_EVT_TD, n = rd16(td);
++		if (n > 258) {
++			n = 258;
++		}
++		for (uint32_t i = 0; i < n; i++) {
++			e[i] = rd8(td + 6 + i);
++		}
++		bt_event(e, n);
++		r = (r + 1) % 32;
++	}
++	if (r != start) {
++		wl_dsb();
++		wr(shm, bt_proto + 0x28, r);
++		ring_r4(BT_FH_BG);
++	}
++}
++
++static void
++bt_start(void)
++{
++	void *bpa = NULL;
++	int bsz = 0;
++	uint32_t bhcs, cfg = 0, cfglen = 0, a, b;
++
++	heap_next = (heap_next + 31u) & ~31u;
++	bhcs = heap_alloc(32);
++	heap_next = (heap_next + 31u) & ~31u;
++	bt_proto = heap_alloc(BT_PROTO_SIZE);
++	if (IODTGetLoaderInfo("SweetBTHCF", &bpa, &bsz) == 0 && bsz > 0 && bsz < 4096) {
++		const uint8_t *h = (const uint8_t *)ml_static_ptovirt((vm_offset_t)bpa);
++		heap_next = (heap_next + 31u) & ~31u;
++		cfg = heap_alloc((uint32_t)bsz);
++		cfglen = (uint32_t)bsz;
++		for (uint32_t i = 0; i < cfglen; i++) {
++			wr8(cfg + i, h[i]);
++		}
++	}
++	if (heap_next > SHM_SIZE) {
++		bt_proto = 0;
++		bt_publish("off", "no room in the radio's shared memory for Bluetooth");
++		return;
++	}
++	for (uint32_t o = 0; o < BT_PROTO_SIZE; o += 4) {
++		wr(shm, bt_proto + o, 0);
++	}
++	wr(shm, bt_proto + 0x00, BT_MAGIC);
++	wr16(bt_proto + 0x14, BT_FH_BG);
++	wr16(bt_proto + 0x16, BT_FH_FG);
++	wr16(bt_proto + 0x18, BT_TH_BG);
++	wr16(bt_proto + 0x1a, BT_TH_FG);
++	wr16(bt_proto + 0xbc, BT_FH_INFO);
++	wr16(bt_proto + 0xbe, BT_TH_INFO);
++	/*
++	 * address: the Wi-Fi address + 1. (Samsung's setup_bhcs reads the SoC unique id at CHIPID 0x10000000 +0x14/+0x18,
++	 * but from here that read is a synchronous external abort: it panicked the kernel on ios96/ios97.)
++	 */
++	{
++		uint64_t uid = 0;
++		for (int i = 0; i < 6; i++) {
++			uid = uid << 8 | wl_mac[i];
++		}
++		uid += 1;
++		if ((uid & 0xffffffffffffull) <= 1) {
++			uid = mach_absolute_time() ^ 0x5eed00a8a8ull;
++		}
++		for (int i = 0; i < 8; i++) {
++			wr(shm, bhcs + 4u * (uint32_t)i, 0);
++		}
++		wr(shm, bhcs + 0, 2);                           /* BHCS_VERSION */
++		wr(shm, bhcs + 4, bt_proto);
++		wr(shm, bhcs + 8, BT_PROTO_SIZE);
++		wr(shm, bhcs + 12, cfg);
++		wr(shm, bhcs + 16, cfglen);
++		wr(shm, bhcs + 20, (uint32_t)((uid & 0xffffff000000ull) >> 24));       /* LAP */
++		wr8(bhcs + 24, (uint8_t)(uid & 0xff));                                  /* UAP */
++		wr16(bhcs + 26, (uint16_t)((uid & 0xffff00ull) >> 8));                  /* NAP */
++	}
++	printf("SWEET A8 BT: BHCS at %#x, protocol at %#x (%#x bytes, magic %#x), config %u bytes; sending SM_MSG_START_REQ\n",
++	    bhcs, bt_proto, BT_PROTO_SIZE, BT_MAGIC, cfglen);
++	bt_publish("starting", "starting the Bluetooth service");
++	mgmt_send(1, 2, 0, bhcs);
++	for (int t = 0; t < 300; t++) {
++		uint32_t ri = rd(shm, mgmt_in.ridx) % mgmt_in.num, wi = rd(shm, mgmt_in.widx) % mgmt_in.num;
++		int cfm = 0;
++		while (ri != wi) {
++			a = rd(shm, mgmt_in.buf + ri * 8);
++			b = rd(shm, mgmt_in.buf + ri * 8 + 4);
++			printf("SWEET A8 BT: mgmt packet %u: %08x %08x\n", ri, a, b);
++			cfm |= (a & 0xffffff) == 0x010201;
++			ri = (ri + 1) % mgmt_in.num;
++		}
++		wl_dsb();
++		wr(shm, mgmt_in.ridx, ri);
++		ring_r4(mgmt_in.rbit);
++		if (cfm) {
++			break;
++		}
++		if (t == 299) {
++			snprintf(bt_status, sizeof(bt_status), "Bluetooth service did not confirm (state %u, features %#x)",
++			    rd8(bt_proto + 0x56), rd(shm, bt_proto + 0x50));
++			printf("SWEET A8 BT: %s\n", bt_status);
++			bt_publish("off", bt_status);
++			bt_proto = 0;
++			return;
++		}
++		sleep_ms(10);
++	}
++	printf("SWEET A8 BT: service started: state %u, features %#x, controller flags %#x\n", rd8(bt_proto + 0x56),
++	    rd(shm, bt_proto + 0x50), rd(shm, bt_proto + 0x4c));
++	bt_cmd_send(0x0c03, NULL, 0);                   /* HCI Reset */
++	{
++		static const uint8_t mask[8] = { 0xff, 0xff, 0xfb, 0xff, 0x07, 0xf8, 0xbf, 0x3d };    /* incl. LE meta */
++		static const uint8_t mode[1] = { 2 };   /* inquiry results with RSSI or extended (EIR: names) */
++		bt_cmd_send(0x0c01, mask, 8);
++		bt_cmd_send(0x0c45, mode, 1);
++	}
++	bt_cmd_send(0x1009, NULL, 0);                   /* Read BD_ADDR */
++	sleep_ms(100);                                  /* let the radio take the first commands (ring of 8) */
++	{
++		static const uint8_t ssp[1] = { 1 };                    /* Secure Simple Pairing on */
++		static const uint8_t cod[3] = { 0x0c, 0x02, 0x5a };     /* class: phone, smartphone; audio, telephony */
++		static const uint8_t scan[1] = { 2 };                   /* page scan: paired headphones can reconnect */
++		bt_cmd_send(0x0c56, ssp, 1);
++		bt_cmd_send(0x0c24, cod, 3);
++		bt_cmd_send(0x0c1a, scan, 1);
++	}
++}
++
++static void
++bt_tick(uint64_t now, uint64_t lim15)
++{
++	if (bt_want && bt_proto == 0) {
++		bt_want = 0;
++		bt_start();
++	}
++	if (bt_proto == 0) {
++		return;
++	}
++	bt_poll();
++	if (bt_scan_req && bt_on && !bt_scanning) {
++		static const uint8_t inq[5] = { 0x33, 0x8b, 0x9e, 8, 0 };      /* GIAC, 8 x 1.28 s, unlimited */
++		static const uint8_t lep[7] = { 1, 0x60, 0, 0x30, 0, 0, 0 };   /* active, 60 ms / 30 ms, public, all */
++		bt_scan_req = 0;
++		bt_scanning = 1;
++		bt_scan_t0 = now;
++		bt_scan_reset();
++		snprintf(bt_status, sizeof(bt_status), "scanning...");
++		bt_publish("on", bt_status);
++		bt_cmd_send(0x0401, inq, 5);
++		bt_cmd_send(0x200b, lep, 7);
++	}
++	if (bt_scanning && now - bt_scan_t0 > lim15) {
++		static const uint8_t off[2] = { 0, 0 };
++		bt_scanning = 0;
++		if (bt_le) {
++			bt_cmd_send(0x200c, off, 2);
++			bt_le = 0;
++		}
++		snprintf(bt_status, sizeof(bt_status), "scan done: %d devices", bt_ndev);
++		bt_publish("on", bt_status);
++		printf("SWEET A8 BT: %s, %u events\n", bt_status, bt_events);
++	}
++	/* after the scan, ask each classic device without a name for it, one at a time */
++	if (bt_on && !bt_scanning && bt_pairing < 0) {
++		if (bt_name_dev >= 0 && now - bt_name_t0 > lim15 / 2) {
++			bt_name_dev = -1;                       /* no answer: go on with the next one */
++		}
++		if (bt_name_dev < 0) {
++			for (int i = 0; i < bt_ndev; i++) {
++				if (!bt_dev[i].name[0] && !bt_dev[i].le && !bt_dev[i].name_asked && !bt_dev[i].connected) {
++					uint8_t more[4] = { bt_dev[i].psrm, 0, (uint8_t)bt_dev[i].clkoff, (uint8_t)(bt_dev[i].clkoff >> 8) };
++					bt_dev[i].name_asked = 1;
++					bt_name_dev = i;
++					bt_name_t0 = now;
++					bt_cmd_addr(0x0419, bt_dev[i].a, more, 4);
++					break;
++				}
++			}
++		}
++	}
++	if (bt_req_op != 0 && bt_on) {
++		int op = bt_req_op, i = bt_find(bt_req_addr);
++		bt_req_op = 0;
++		if (i < 0) {
++			snprintf(bt_status, sizeof(bt_status), "that device is gone; scan again");
++			bt_publish("on", bt_status);
++		} else if (op == 1 || op == 2) {                /* pair / connect */
++			if (bt_dev[i].le) {
++				bt_say("is a Bluetooth LE device; only classic devices (headphones, speakers) can pair for now", i);
++			} else if (bt_dev[i].connected) {
++				if (!bt_dev[i].paired) {
++					bt_pairing = i;
++					bt_cmd_handle(0x0411, bt_dev[i].handle, NULL, 0);
++				}
++			} else {
++				if (op == 1) {
++					bt_pairing = i;
++				}
++				if (bt_name_dev >= 0) {
++					bt_cmd_send(0x041a, bt_dev[bt_name_dev].a, 6);  /* Remote Name Request Cancel */
++					bt_name_dev = -1;
++				}
++				bt_page(i);
++			}
++		} else if (op == 3 || op == 4) {                /* disconnect / forget */
++			if (bt_dev[i].connected) {
++				static const uint8_t why = 0x13;        /* remote user terminated */
++				bt_cmd_handle(0x0406, bt_dev[i].handle, &why, 1);
++			}
++			if (op == 4) {
++				bt_dev[i].paired = 0;
++				bt_dev[i].haskey = 0;
++				bzero(bt_dev[i].key, sizeof(bt_dev[i].key));
++				bt_say("forgotten", i);
++			}
++		}
++	}
++}
++
++/* "AA:BB:CC:DD:EE:FF" (as shown, most significant first) -> HCI order */
++static int
++bt_parse_addr(const char *s, uint8_t a[6])
++{
++	for (int k = 0; k < 6; k++) {
++		int v = 0;
++		for (int d = 0; d < 2; d++) {
++			char c = *s++;
++			v <<= 4;
++			if (c >= '0' && c <= '9') {
++				v |= c - '0';
++			} else if (c >= 'A' && c <= 'F') {
++				v |= c - 'A' + 10;
++			} else if (c >= 'a' && c <= 'f') {
++				v |= c - 'a' + 10;
++			} else {
++				return -1;
++			}
++		}
++		a[5 - k] = (uint8_t)v;
++		if (k < 5 && *s++ != ':') {
++			return -1;
++		}
++	}
++	return 0;
++}
++
++static int
++bt_cmd(const char *cmd)
++{
++	static const struct { const char *w; int op; } ops[] = {
++		{ "pair ", 1 }, { "connect ", 2 }, { "disconnect ", 3 }, { "forget ", 4 },
++	};
++
++	if (strncmp(cmd, "on", 2) == 0) {
++		bt_want = 1;
++	} else if (strncmp(cmd, "scan", 4) == 0) {
++		bt_want = 1;
++		bt_scan_req = 1;
++	} else {
++		for (size_t k = 0; k < sizeof(ops) / sizeof(ops[0]); k++) {
++			size_t l = strlen(ops[k].w);
++			if (strncmp(cmd, ops[k].w, l) == 0) {
++				if (bt_parse_addr(cmd + l, bt_req_addr) != 0) {
++					return EINVAL;
++				}
++				bt_req_op = ops[k].op;
++				return 0;
++			}
++		}
++	}
++	return 0;
++}
++
++/*
++ * Apple80211 front end (a8wifi80211=1, stage 1). iokit/Kernel/arm/SweetA8WiFi.cpp turns each IO80211 get/set into a
++ * call here. Layouts (version 1, little-endian) are those of IO80211's apple80211_*_data structures as AirportItlwm's
++ * reverse-engineered headers describe them (OpenIntelWireless/itlwm, read for facts). Unknown types answer
++ * EOPNOTSUPP; every type is counted and summarised every 30 s ("SWEET 80211:"), which is how the next stage learns
++ * what wifid needs. Returns an errno (0 = success); *outlen = bytes of reply written to out.
++ */
++#define A11_SSID 1
++#define A11_AUTH_TYPE 2
++#define A11_CHANNEL 4
++#define A11_TXPOWER 7
++#define A11_RATE 8
++#define A11_BSSID 9
++#define A11_SCAN_REQ 10
++#define A11_SCAN_RESULT 11
++#define A11_CARD_CAPABILITIES 12
++#define A11_STATE 13
++#define A11_PHY_MODE 14
++#define A11_OP_MODE 15
++#define A11_RSSI 16
++#define A11_NOISE 17
++#define A11_POWER 19
++#define A11_ASSOCIATE 20
++#define A11_DISASSOCIATE 22
++#define A11_SUPPORTED_CHANNELS 27
++#define A11_LOCALE 28
++#define A11_DRIVER_VERSION 43
++#define A11_HARDWARE_VERSION 44
++#define A11_COUNTRY_CODE 51
++#define A11_POWERSAVE 5
++#define A11_INT_MIT 18
++#define A11_SCAN_REQ_MULTIPLE 86
++#define A11_CURRENT_NETWORK 103
++#define A11_LINK_CHANGED_EVENT_DATA 156
++#define A11_CHANNELS_INFO 207
++#define A11_HW_SUPPORTED_CHANNELS 254
++#define A11_SET_PROPERTY 383
++#define A11_6G_MODE 422
++
++struct a11_stat {
++	uint16_t type;
++	uint8_t set;
++	uint8_t err;
++	uint32_t n;
++};
++static struct a11_stat a11_stats[96];
++static int a11_nstats;
++static uint32_t a11_total, a11_opens, a11_scan_cursor;
++static char a11_notes[160];
++static int a11_wifi_ready;
++extern void sweet_a80211_ready(void);
++
++static char a11_seq[1400];               /* xnu 0165: the first requests in order, "g43 g12 s10!45 ..." */
++
++static void
++a11_count(int set, uint32_t type, int err)
++{
++	size_t sl = strlen(a11_seq);
++	if (sl < sizeof(a11_seq) - 12) {
++		snprintf(a11_seq + sl, sizeof(a11_seq) - sl, err ? " %c%u!%d" : " %c%u", set ? 's' : 'g', type, err);
++	}
++	for (int i = 0; i < a11_nstats; i++) {
++		if (a11_stats[i].type == type && a11_stats[i].set == set) {
++			a11_stats[i].n++;
++			a11_stats[i].err = (uint8_t)err;
++			return;
++		}
++	}
++	if (a11_nstats < (int)(sizeof(a11_stats) / sizeof(a11_stats[0]))) {
++		a11_stats[a11_nstats++] = (struct a11_stat){ (uint16_t)type, (uint8_t)set, (uint8_t)err, 1 };
++	}
++}
++
++/*
++ * xnu 0166: IO80211 events for wifid. IO80211.framework's event socket (SIOCSKEVFILT vendor 1 / class 6 /
++ * subclass 1) reads kern_event_msg: event_code @0x14, the interface name (16 bytes) @0x18 compared with the bound
++ * interface, payload @0x28 (__eventRead, iOS 16.7). wifid waits for APPLE80211_M_DRIVER_AVAILABLE (55) before using
++ * the device: {u64 event, u64 available, u32 reason, u32 sub_reason, pad[160]} (0xb8 bytes).
++ */
++#define A11_EV_LINK_CHANGED 4
++#define A11_EV_SCAN_DONE 10
++#define A11_EV_SSID_CHANGED 2
++#define A11_EV_BSSID_CHANGED 3
++#define A11_EV_ASSOC_DONE 9
++#define A11_EV_DRIVER_AVAILABLE 55
++static volatile int a11_scan_wanted, a11_scan_done_post;  /* xnu 0172: IO80211 asked for a scan / post SCAN_DONE */
++static uint64_t a11_avail_due;          /* mach time: post DRIVER_AVAILABLE then (0 = nothing pending) */
++static uint32_t a11_events;
++
++static void
++a11_post(uint32_t code, const void *data, uint32_t len)
++{
++	struct kev_msg ev;
++	char ifname[16] = "en2";
++
++	memset(&ev, 0, sizeof(ev));
++	ev.vendor_code = KEV_VENDOR_APPLE;
++	ev.kev_class = KEV_IEEE80211_CLASS;
++	ev.kev_subclass = 1;
++	ev.event_code = code;
++	ev.dv[0].data_length = sizeof(ifname);
++	ev.dv[0].data_ptr = ifname;
++	if (len) {
++		ev.dv[1].data_length = len;
++		ev.dv[1].data_ptr = (void *)(uintptr_t)data;
++	}
++	int e = kev_post_msg(&ev);
++	a11_events++;
++	if (a11_events <= 24) {
++		printf("SWEET 80211: event %u (%u bytes) posted, %d\n", code, len, e);
++	}
++}
++
++static void
++a11_post_driver_available(void)
++{
++	uint8_t d[0xb8];
++
++	memset(d, 0, sizeof(d));
++	uint64_t ev = A11_EV_DRIVER_AVAILABLE, avail = 1;
++	memcpy(d + 0, &ev, 8);
++	memcpy(d + 8, &avail, 8);
++	a11_post(A11_EV_DRIVER_AVAILABLE, d, sizeof(d));
++}
++
++void sweet_a80211_note(const char *what, uint32_t a, uint32_t b);
++void
++sweet_a80211_note(const char *what, uint32_t a, uint32_t b)
++{
++	size_t l = strlen(a11_notes);
++	if (strcmp(what, "open") == 0 || strcmp(what, "useiouc") == 0) {
++		uint64_t d;
++		if (strcmp(what, "open") == 0) {
++			a11_opens++;
++		}
++		nanoseconds_to_absolutetime(3ull * NSEC_PER_SEC, &d);
++		a11_avail_due = mach_absolute_time() + d;       /* wifid listens once its bind is done */
++	}
++	if (l < sizeof(a11_notes) - 32) {
++		snprintf(a11_notes + l, sizeof(a11_notes) - l, " %s:%x/%x", what, a, b);
++	}
++	printf("SWEET 80211: %s %#x %#x\n", what, a, b);
++}
++
++static void
++a11_put32(uint8_t *o, uint32_t off, uint32_t v)
++{
++	memcpy(o + off, &v, 4);
++}
++
++/* channel number and apple80211 channel flags (20 MHz, 2.4 or 5 GHz) for a centre frequency */
++static void
++a11_chan(uint16_t mhz, uint32_t *ch, uint32_t *flags)
++{
++	if (mhz < 2400) {
++		*ch = 0;
++		*flags = 0x2;
++	} else if (mhz >= 5000) {
++		*ch = (uint32_t)(mhz - 5000) / 5;
++		*flags = 0x2 | 0x10;
++	} else {
++		*ch = mhz == 2484 ? 14 : (uint32_t)(mhz - 2407) / 5;
++		*flags = 0x2 | 0x8;
++	}
++}
++
++static int
++a11_joined(void)
++{
++	return connected && join_idx >= 0 && join_idx < n_nets ? join_idx : -1;
++}
++
++int sweet_a80211_request(int set, uint32_t type, uint32_t val, const void *in, uint32_t inlen, void *outv,
++    uint32_t outcap, uint32_t *outlen);
++int
++sweet_a80211_request(int set, uint32_t type, uint32_t val, const void *in, uint32_t inlen, void *outv, uint32_t outcap,
++    uint32_t *outlen)
++{
++	uint8_t *o = outv;
++	int err = 0, j = a11_joined();
++	uint32_t n = 0, ch, fl;
++
++	(void)val;
++	a11_total++;
++	*outlen = 0;
++	if (set) {
++		switch (type) {
++		case A11_SCAN_REQ:
++		case A11_SCAN_REQ_MULTIPLE:
++			scan_req = 1;
++			a11_scan_cursor = 0;
++			a11_scan_wanted = 1;    /* SCAN_DONE goes out when the firmware's SCAN_DONE_IND arrives */
++			break;
++		case A11_POWER: {       /* apple80211_power_data {version, num_radios, power_state[]}: remembered */
++			uint32_t ps = 1;
++			if (inlen >= 12) {
++				memcpy(&ps, (const uint8_t *)in + 8, 4);
++			} else {
++				ps = val;
++			}
++			a11_power = ps != 0;
++			a11_post(1 /* APPLE80211_M_POWER_CHANGED */, NULL, 0);
++			if (!a11_power) {
++				a11_leave_req = 1;
++			} else {
++				scan_req = 1;
++			}
++			break;
++		}
++		case A11_ASSOCIATE:
++			/* apple80211_assoc_data: version, u16 mode, u16 auth lower, u16 auth upper, (pad) u32 ssid_len @12, ssid @16 */
++			if (inlen >= 48) {
++				uint32_t l;
++				memcpy(&l, (const uint8_t *)in + 12, 4);
++				if (l > 0 && l <= 32) {
++					memcpy(join_ssid, (const uint8_t *)in + 16, l);
++					join_ssid[l] = 0;
++					join_req = 1;
++					a11_leave_req = 0;      /* xnu 0177: wifid sends DISASSOCIATE right before; don't undo this join */
++					break;
++				}
++			}
++			err = EINVAL;
++			break;
++		case A11_DISASSOCIATE:          /* xnu 0173: leave the network (done in the Wi-Fi thread) */
++			a11_leave_req = 1;
++			join_req = 0;
++			break;
++		case A11_COUNTRY_CODE:          /* xnu 0177: wifid sets US every second until this succeeds */
++		case A11_LOCALE:
++		case A11_6G_MODE:               /* no 6 GHz radio: accepting "off" lets _performAssociation go on (it failed 0x66) */
++		case A11_SET_PROPERTY:          /* IO80211InterfaceExternelPowerState / HeartBeat hints */
++			break;
++		default:
++			err = EOPNOTSUPP;
++			break;
++		}
++		a11_count(1, type, err);
++		return err;
++	}
++	if (outcap < 4) {
++		a11_count(0, type, EINVAL);
++		return EINVAL;
++	}
++	switch (type) {
++	case A11_DRIVER_VERSION:
++	case A11_HARDWARE_VERSION: {
++		const char *v = type == A11_DRIVER_VERSION ? "SweetA8 SCSC 1.0 (ios-sweet)" : "Samsung S5E7885 WLBT (Maxwell)";
++		uint16_t l = (uint16_t)strlen(v);
++		if (outcap < 6 + (uint32_t)l + 1) {
++			err = ENOSPC;
++			break;
++		}
++		a11_put32(o, 0, 1);
++		memcpy(o + 4, &l, 2);
++		memcpy(o + 6, v, l + 1);
++		n = 6 + 256;
++		break;
++	}
++	case A11_CARD_CAPABILITIES: {
++		/*
++		 * APPLE80211_CAP_* bitmap: WEP 0, TKIP 1, AES_CCM 3, PMGT 6, SHSLOT 9, SHPREAMBLE 10, TKIPMIC 12, WPA1 13,
++		 * WPA2 14, WPA 15, WME 17, SHORT_GI_20MHZ 19. iOS 16's bind asks for it raw (13 bytes into the handle);
++		 * the macOS-style apple80211_capability_data (18 bytes) has a version word in front.
++		 */
++		static const uint8_t caps[3] = { 0x4b, 0xf6, 0x0a };
++		uint32_t at = outcap >= 18 ? 4 : 0;
++		if (at) {
++			a11_put32(o, 0, 1);
++		}
++		memcpy(o + at, caps, sizeof(caps));
++		n = at ? 18 : (outcap < 13 ? outcap : 13);
++		break;
++	}
++	case A11_POWER:                 /* version, num_radios, power_state[4] */
++		a11_put32(o, 0, 1);
++		a11_put32(o, 4, 1);
++		a11_put32(o, 8, a11_wifi_ready && a11_power ? 1 : 0);
++		n = 24;
++		break;
++	case A11_STATE:
++		a11_put32(o, 0, 1);
++		if (outcap >= 8) {
++			a11_put32(o, 4, j >= 0 ? 4 : joining ? 3 : scanning ? 1 : 0);
++			n = 8;
++		} else {
++			a11_put32(o, 0, j >= 0 ? 4 : 0);
++			n = 4;
++		}
++		break;
++	case A11_OP_MODE:
++		a11_put32(o, 0, 1);
++		a11_put32(o, 4, 0x1);   /* infrastructure station */
++		n = 8;
++		break;
++	case A11_PHY_MODE:
++		a11_put32(o, 0, 1);
++		a11_put32(o, 4, 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x80);  /* auto, 11a/b/g/n/ac */
++		a11_put32(o, 8, j >= 0 ? (nets[j].mhz >= 5000 ? 0x80 : 0x10) : 0x1);
++		n = 12;
++		break;
++	case A11_LOCALE:
++		a11_put32(o, 0, 1);
++		a11_put32(o, 4, 1);     /* FCC */
++		n = 8;
++		break;
++	case A11_COUNTRY_CODE:
++		a11_put32(o, 0, 1);
++		memcpy(o + 4, "US", 3);
++		n = 7;
++		break;
++	case A11_SSID:
++		if (j < 0) {
++			err = ENXIO;
++			break;
++		}
++		a11_put32(o, 0, 1);
++		a11_put32(o, 4, (uint32_t)strlen(nets[j].ssid));
++		memcpy(o + 8, nets[j].ssid, strlen(nets[j].ssid));
++		n = 40;
++		break;
++	case A11_BSSID:
++		if (j < 0) {
++			err = ENXIO;
++			break;
++		}
++		a11_put32(o, 0, 1);
++		memcpy(o + 4, nets[j].bssid, 6);
++		n = 10;
++		break;
++	case A11_CHANNEL:
++		if (j < 0) {
++			err = ENXIO;
++			break;
++		}
++		a11_chan(nets[j].mhz, &ch, &fl);
++		a11_put32(o, 0, 1);
++		a11_put32(o, 4, 1);
++		a11_put32(o, 8, ch);
++		a11_put32(o, 12, fl);
++		n = 16;
++		break;
++	case A11_RSSI:
++	case A11_NOISE: {
++		int32_t v = type == A11_NOISE ? -92 : (j >= 0 ? nets[j].rssi : -100);
++		if (type == A11_RSSI && j < 0) {
++			err = ENXIO;
++			break;
++		}
++		a11_put32(o, 0, 1);
++		a11_put32(o, 4, 1);
++		a11_put32(o, 8, 0);     /* dBm */
++		a11_put32(o, 12, (uint32_t)v);
++		a11_put32(o, 28, (uint32_t)v);
++		n = 52;
++		break;
++	}
++	case A11_CHANNELS_INFO: {
++		/*
++		 * apple80211_channels_info (AirportItlwm's layout): version, unk1, u16 count @8, u16 chanspec[128] @0xa
++		 * (Broadcom: 20 MHz = 0x1000, 5 GHz band = 0xc000 | control channel), u8 chan_num[128] @0x10a, then
++		 * indoor @0x18a / radar @0x20a / passive @0x28a / 40 MHz @0x30a / 80 MHz @0x38a flags (all 0 here).
++		 */
++		static const uint8_t c2[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
++		static const uint8_t c5[] = { 36, 40, 44, 48, 149, 153, 157, 161, 165 };
++		uint16_t k = 0;
++		if (outcap < 0x38a + 128) {
++			err = ENOSPC;
++			break;
++		}
++		a11_put32(o, 0, 1);
++		for (unsigned i = 0; i < sizeof(c2); i++, k++) {
++			uint16_t cs = (uint16_t)(0x1000 | c2[i]);
++			memcpy(o + 0xa + 2 * k, &cs, 2);
++			o[0x10a + k] = c2[i];
++		}
++		for (unsigned i = 0; i < sizeof(c5); i++, k++) {
++			uint16_t cs = (uint16_t)(0xd000 | c5[i]);
++			memcpy(o + 0xa + 2 * k, &cs, 2);
++			o[0x10a + k] = c5[i];
++		}
++		memcpy(o + 8, &k, 2);
++		n = outcap;
++		break;
++	}
++	case A11_HW_SUPPORTED_CHANNELS:         /* same shape as SUPPORTED_CHANNELS (a guess; see the next log) */
++	case A11_SUPPORTED_CHANNELS: {
++		static const uint16_t mhz[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
++			                        5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };
++		uint32_t k = 0;
++		a11_put32(o, 0, 1);
++		for (unsigned i = 0; i < sizeof(mhz) / sizeof(mhz[0]) && 8 + (k + 1) * 12 <= outcap; i++, k++) {
++			a11_chan(mhz[i], &ch, &fl);
++			a11_put32(o, 8 + k * 12, 1);
++			a11_put32(o, 12 + k * 12, ch);
++			a11_put32(o, 16 + k * 12, fl);
++		}
++		a11_put32(o, 4, k);
++		n = 8 + 128 * 12;
++		break;
++	}
++	case A11_SCAN_RESULT: {
++		/*
++		 * xnu 0175: iOS 16 reads one apple80211_scan_result per get into a 0x488-byte buffer (len 0x48c,
++		 * Apple80211Scan): version, channel {version, number, flags} @4, noise @0x12, snr @0x14, rssi @0x16,
++		 * beacon interval @0x18, capability @0x1a, bssid @0x1c, rate count @0x22 + rates (Mbps, u32) @0x24,
++		 * ssid len @0x60 + ssid @0x61, age @0x84, ie_len @0x8a, the frame's IEs @0x8c (up to 1024).
++		 * ENXIO after the last one, EBUSY while scanning.
++		 */
++		/*
++		 * xnu 0176: the end of the list must be EIO (5) or 0xe0820446: __dispatchAsyncScanEvent keeps the results
++		 * only for those and drops the whole batch for anything else (ENXIO before: "0 networks").
++		 */
++		if (a11_scan_cursor >= (uint32_t)n_nets || scanning) {
++			err = scanning ? EBUSY : EIO;
++			break;
++		}
++		struct wnet *w = &nets[a11_scan_cursor++];
++		a11_chan(w->mhz, &ch, &fl);
++		a11_put32(o, 0, 1);
++		a11_put32(o, 4, 1);
++		a11_put32(o, 8, ch);
++		a11_put32(o, 12, fl);
++		int16_t noise = -92, rssi = w->rssi, snr = (int16_t)(w->rssi + 92);
++		memcpy(o + 0x12, &noise, 2);
++		memcpy(o + 0x14, &snr, 2);
++		memcpy(o + 0x16, &rssi, 2);
++		memcpy(o + 0x18, &w->bint, 2);
++		memcpy(o + 0x1a, &w->cap, 2);
++		memcpy(o + 0x1c, w->bssid, 6);
++		uint8_t nr = 0;
++		for (uint32_t p = 0; p + 2 <= w->ie_len;) {
++			uint8_t id = w->ie[p], il = w->ie[p + 1];
++			if (p + 2 + il > w->ie_len) {
++				break;
++			}
++			if (id == 1 || id == 50) {      /* (extended) supported rates, 500 kb/s units */
++				for (uint8_t k = 0; k < il && nr < 15; k++) {
++					a11_put32(o, 0x24 + 4u * nr++, (uint32_t)(w->ie[p + 2 + k] & 0x7f) / 2);
++				}
++			}
++			p += 2u + il;
++		}
++		o[0x22] = nr;
++		o[0x60] = (uint8_t)strlen(w->ssid);
++		memcpy(o + 0x61, w->ssid, strlen(w->ssid));
++		uint16_t iel = (uint16_t)MIN((uint32_t)w->ie_len, outcap > 0x8c ? outcap - 0x8c : 0);
++		memcpy(o + 0x8a, &iel, 2);
++		memcpy(o + 0x8c, w->ie, iel);
++		n = 0x8c + iel;
++		break;
++	}
++	case A11_LINK_CHANGED_EVENT_DATA: {     /* isLinkDown @0, rssi @4, snr @8, nf @10, voluntary @16, reason @20 */
++		int32_t rssi = j >= 0 ? nets[j].rssi : -100;
++		uint16_t snr = (uint16_t)(rssi + 92), nf = (uint16_t)(int16_t)-92;
++		o[0] = j < 0;
++		a11_put32(o, 4, (uint32_t)rssi);
++		memcpy(o + 8, &snr, 2);
++		memcpy(o + 10, &nf, 2);
++		n = 24;
++		break;
++	}
++	case A11_CURRENT_NETWORK:       /* the joined network's scan result; nothing while not associated */
++		err = j < 0 ? ENXIO : EOPNOTSUPP;
++		break;
++	case A11_POWERSAVE:             /* version, powersave level (0 = off) */
++		a11_put32(o, 0, 1);
++		a11_put32(o, 4, 0);
++		n = 8;
++		break;
++	case A11_INT_MIT:               /* version, interference mitigation (1 = off) */
++		a11_put32(o, 0, 1);
++		a11_put32(o, 4, 1);
++		n = 8;
++		break;
++	case A11_RATE:                  /* version, num_radios, rate[4] (Mbps) */
++		if (j < 0) {
++			err = ENXIO;
++			break;
++		}
++		a11_put32(o, 0, 1);
++		a11_put32(o, 4, 1);
++		a11_put32(o, 8, 72);
++		n = 24;
++		break;
++	default:
++		err = EOPNOTSUPP;
++		break;
++	}
++	if (err == 0) {
++		*outlen = n > outcap ? outcap : n;
++	}
++	a11_count(0, type, err);
++	return err;
++}
++
++/* every 30 s from wifi_run: what IO80211 asked for (type x count, !errno); xnu 0172: printed in short chunks */
++static void
++a11_print_chunks(const char *tag, const char *text)
++{
++	size_t len = strlen(text);
++	for (size_t at = 0; at < len; at += 180) {
++		char part[184];
++		strlcpy(part, text + at, sizeof(part) < len - at + 1 ? sizeof(part) : len - at + 1);
++		part[180] = 0;
++		printf("SWEET 80211: %s%s %s\n", tag, at ? "+" : ":", part);
++	}
++}
++
++static void
++a11_summary(void)
++{
++	static char line[1200];
++	int l = snprintf(line, sizeof(line), "%u requests, %u opens, %u events;%s; get", a11_total, a11_opens, a11_events,
++	    a11_notes[0] ? a11_notes : " no notes");
++	for (int set = 0; set < 2; set++) {
++		if (set) {
++			l += snprintf(line + l, sizeof(line) - (size_t)l, "; set");
++		}
++		for (int i = 0; i < a11_nstats && l < (int)sizeof(line) - 24; i++) {
++			if (a11_stats[i].set == set) {
++				l += snprintf(line + l, sizeof(line) - (size_t)l, a11_stats[i].err ? " %ux%u!%u" : " %ux%u",
++				    a11_stats[i].type, a11_stats[i].n, a11_stats[i].err);
++			}
++		}
++	}
++	a11_print_chunks("stats", line);
++	a11_print_chunks("order", a11_seq[0] ? a11_seq : "(none)");
++}
++
++static void
++wifi_run(uint32_t panic_off)
++{
++	void *bpa = NULL;
++	int bsz = 0, cfm = 0;
++	uint32_t mib_sz = 0, ver, cfg;
++	uint64_t now, lim15, lim2, lim3, pub_t0 = 0;
++	char d[200];
++
++	heap_next = (heap_next + 0xfffu) & ~0xfffu;
++	wl = heap_next;
++	if (wl + WL_SIZE > SHM_SIZE) {
++		app_state("off", "radio running, but no room for the Wi-Fi buffers");
++		return;
++	}
++	heap_next += WL_SIZE;
++	for (uint32_t o = 0; o < WL_TX; o += 4) {
++		wr(shm, wl + o, 0);
++	}
++	if (IODTGetLoaderInfo("SweetWLANHCF", &bpa, &bsz) == 0 && bsz > 8) {
++		const uint8_t *h = (const uint8_t *)ml_static_ptovirt((vm_offset_t)bpa);
++		if (h[7] == 1 && (uint32_t)bsz - 8 <= WL_MIB_MAX) {
++			mib_sz = (uint32_t)bsz - 8;
++			for (uint32_t i = 0; i < mib_sz; i++) {
++				wr8(wl + WL_MIB + i, h[8 + i]);
++			}
++		}
++	}
++	put_cfg(wl + HC_V4, 4, mib_sz);
++	put_cfg(wl + HC_V3, 3, mib_sz);
++	wr(shm, wl + HC_INIT + 0, 0xcaaa0400u);
++	wr(shm, wl + HC_INIT + 8, wl + HC_V4);
++	wr(shm, wl + HC_INIT + 12, wl + HC_V3);
++	{
++		/*
++		 * xnu 0167: a stable address from the ADT's /chosen mac-address-wifi0 (tools/adt-radios.py; iBoot puts
++		 * it there on iPhones and MobileGestalt reads it), so DHCP leases and known networks survive reboots.
++		 * Without one: a locally administered address from the timer, as before.
++		 */
++		DTEntry ch;
++		void const *mp = NULL;
++		unsigned int msz = 0;
++		if (SecureDTLookupEntry(NULL, "/chosen", &ch) == kSuccess &&
++		    SecureDTGetProperty(ch, "mac-address-wifi0", &mp, &msz) == kSuccess && msz >= 6) {
++			memcpy(wl_mac, mp, 6);
++			printf("SWEET A8 WIFI: MAC %02x:%02x:%02x:%02x:%02x:%02x from the device tree\n", wl_mac[0], wl_mac[1],
++			    wl_mac[2], wl_mac[3], wl_mac[4], wl_mac[5]);
++		} else {
++			uint64_t t = mach_absolute_time();
++			wl_mac[0] = 0x02;               /* locally administered */
++			for (int i = 1; i < 6; i++) {
++				wl_mac[i] = (uint8_t)(t >> (8 * i));
++			}
++		}
++	}
++	(void)mgmt_poll();                      /* consumes MM_START_IND */
++	printf("SWEET A8 WIFI: WLAN region at %#x, MIB %u bytes; sending SM_MSG_START_REQ\n", wl, mib_sz);
++	mgmt_send(1, 1, 0, wl + HC_INIT);
++	for (int t = 0; t < 300 && !cfm; t++) {
++		sleep_ms(10);
++		cfm = mgmt_poll();
++	}
++	ver = rd(shm, wl + HC_INIT + 4);
++	cfg = ver == 3 ? HC_V3 : HC_V4;
++	headroom = rd8(wl + cfg + 28);
++	tailroom = rd8(wl + cfg + 29);
++	snprintf(d, sizeof(d), "Wi-Fi service %s (HIP v%u, MLME SAP %#x, room %u/%u, MIB %u bytes)", cfm ? "started" :
++	    "did not confirm", ver, rd16(wl + cfg + 12), headroom, tailroom, mib_sz);
++	printf("SWEET A8 WIFI: %s; compat %#x build %u\n", d, rd(shm, wl + cfg + 8), rd(shm, wl + cfg + 20));
++	if (!cfm || (ver != 3 && ver != 4)) {
++		wl_publish("off", d);
++		return;
++	}
++	wl_publish("on", d);
++	sweet_a8net_set_handler(0, wl_cmd);
++	{
++		int a = 0;
++		a80211_on = PE_parse_boot_argn("a8wifi80211", &a, sizeof(a)) && a == 1;
++	}
++	if (a80211_on) {                        /* en2 now (not at the first join) so wifid finds it, then the service */
++		a11_wifi_ready = 1;
++		net_attach();
++		sweet_a80211_ready();
++		printf("SWEET 80211: a8wifi80211=1: en2 up, IO80211SkywalkInterface published\n");
++	}
++	sweet_a8net_set_handler(1, bt_cmd);
++	bt_publish("off", "radio running; turn Bluetooth on to start it");
++	/* Unattended test: boot-arg a8join=SSID joins that open network after each scan, up to 3 attempts. */
++	{
++		char ssid[33] = "";
++		if (PE_parse_boot_argn("a8join", ssid, sizeof(ssid)) && ssid[0]) {
++			ssid[32] = 0;
++			strlcpy(join_ssid, ssid, sizeof(join_ssid));
++			auto_join = 3;
++			printf("SWEET A8 WIFI: a8join: will join %s after the scan\n", join_ssid);
++		}
++	}
++	{
++		/* xnu 0181: boot-arg a8country=XX (default US, a8country=0 skips); a8bton=1 starts the BT service too */
++		char cc[4] = "US";
++		uint32_t bton = 0;
++		PE_parse_boot_argn("a8country", cc, sizeof(cc));
++		if (cc[0] != '0' && cc[0] && cc[1]) {
++			wl_set_country(cc);
++		}
++		if (PE_parse_boot_argn("a8bton", &bton, sizeof(bton)) && bton == 1) {
++			bt_want = 1;
++			printf("SWEET A8 WIFI: a8bton=1: starting the BT service as well\n");
++		}
++	}
++	scan_req = 1;
++	nanoseconds_to_absolutetime(15ull * NSEC_PER_SEC, &lim15);
++	nanoseconds_to_absolutetime(2ull * NSEC_PER_SEC, &lim2);
++	nanoseconds_to_absolutetime(3ull * NSEC_PER_SEC, &lim3);
++	for (;;) {
++		wl_drain(Q_TH_CTRL);
++		wl_drain(Q_TH_DAT);
++		mxlog_drain();
++		q_set(Q_FH_RFB, 1, q_idx(Q_FH_RFB, 0));     /* host buffers given back: our pool is round-robin */
++		now = mach_absolute_time();
++		if (scanning && now - scan_t0 > lim15) {
++			scanning = 0;
++			snprintf(wl_status, sizeof(wl_status), "scan timed out: %d networks, %u results, %u signals", n_nets,
++			    wl_scan_inds, wl_sigs);
++			wl_publish("on", wl_status);
++		}
++		if (join_req && !scanning && !joining) {
++			join_req = 0;
++			start_join();
++		}
++		if (joining && mach_absolute_time() - join_t0 > lim15) {        /* join_t0 can be newer than now (ios90) */
++			join_failed("join timed out", 0);
++		}
++		if (scan_req && !scanning && !joining) {
++			scan_req = 0;
++			send_scan();
++		}
++		if (connected) {
++			net_tick(now, lim3);
++		}
++		bt_tick(now, lim15);
++		if (connected && (net_note_new || now - pub_t0 > lim2)) {
++			static uint32_t last_rx;
++			pub_t0 = now;
++			if (net_note_new || rx_frames != last_rx) {
++				net_note_new = 0;
++				last_rx = rx_frames;
++				snprintf(wl_status, sizeof(wl_status), "connected to %s: %s (%u in / %u out)", join_ssid,
++				    net_note[0] ? net_note : "getting an address...", rx_frames, tx_frames);
++				wl_publish("on", wl_status);
++			}
++		}
++		if (rd(shm, panic_off) | rd(shm, panic_off + 12)) {
++			snprintf(d, sizeof(d), "radio firmware crashed while Wi-Fi was starting (boot step %#x, record %08x %08x)",
++			    rd(mbox2, ISSR(0)), rd(shm, panic_off + 8), rd(shm, panic_off + 12));
++			wl_publish("off", d);
++			printf("SWEET A8 WIFI: %s\n", d);
++			return;
++		}
++		if (a11_leave_req) {
++			a11_leave_req = 0;
++			if (connected || joining) {
++				joining = 0;
++				del_vif();
++				snprintf(wl_status, sizeof(wl_status), "left %s", join_ssid);
++				wl_publish("on", wl_status);
++			}
++		}
++		if (a80211_on && a11_link_post) {
++			/*
++			 * xnu 0173: a join finished or the link went away. wifid: ASSOC_DONE, SSID/BSSID_CHANGED,
++			 * LINK_CHANGED {isLinkDown, rssi, snr, nf}; the network stack: KEV_DL_LINK_ON / OFF for en2.
++			 */
++			int up = a11_link_post == 1;
++			a11_link_post = 0;
++			uint8_t lc[24];
++			int jj = a11_joined();
++			int32_t rssi = up && jj >= 0 ? nets[jj].rssi : -100;
++			uint16_t snr = (uint16_t)(rssi + 92), nf = (uint16_t)(int16_t)-92;
++			memset(lc, 0, sizeof(lc));
++			lc[0] = !up;
++			memcpy(lc + 4, &rssi, 4);
++			memcpy(lc + 8, &snr, 2);
++			memcpy(lc + 10, &nf, 2);
++			if (up) {
++				a11_post(A11_EV_ASSOC_DONE, NULL, 0);
++			}
++			a11_post(A11_EV_SSID_CHANGED, NULL, 0);
++			a11_post(A11_EV_BSSID_CHANGED, NULL, 0);
++			a11_post(A11_EV_LINK_CHANGED, lc, sizeof(lc));
++			if (wl_ifp) {
++				dlil_post_msg(wl_ifp, KEV_DL_SUBCLASS, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF, NULL, 0, FALSE);
++			}
++		}
++		if (a80211_on && a11_scan_done_post) {
++			a11_scan_done_post = 0;
++			a11_post(A11_EV_SCAN_DONE, NULL, 0);
++		}
++		if (a80211_on && a11_avail_due && now > a11_avail_due) {
++			a11_avail_due = 0;
++			a11_post_driver_available();
++		}
++		if (a80211_on) {
++			static uint64_t a11_t0;
++			if (a11_t0 == 0 || now - a11_t0 > 10 * lim3) {     /* 30 s */
++				a11_t0 = now;
++				a11_summary();
++			}
++		}
++		sleep_ms(20);
++	}
++}
++
++static void
++wlbt_thread(void *arg, wait_result_t wr_)
++{
++	uint32_t size = 0, runtime, entry, panic_off, magic;
++	char build[80];
++	int error;
++
++	(void)arg;
++	(void)wr_;
++	app_state("waiting", "radio core test starts 60 s after boot");
++	sleep_ms(60000);                /* the root file system is mounted and the boot is past its busiest */
++	app_state("starting", "loading the WLBT firmware");
++	shm = ml_io_map(SHM_PA, SHM_SIZE);
++	mbox = ml_io_map(MBOX_PA, 0x1000);
++	mbox2 = ml_io_map(MBOX2_PA, 0x1000);
++	pmu = ml_io_map(PMU_PA, 0x8000);
++	if (!shm || !mbox || !pmu || !mbox2) {
++		printf("SWEET A8 WLBT: cannot map the registers\n");
++		goto out;
++	}
++	printf("SWEET A8 WLBT: 1 look: mailbox2 IS_VERSION %#x ISSR0-3 %#x %#x %#x %#x\n", rd(mbox2, IS_VERSION),
++	    rd(mbox2, ISSR(0)), rd(mbox2, ISSR(1)), rd(mbox2, ISSR(2)), rd(mbox2, ISSR(3)));
++	printf("SWEET A8 WLBT: 1 look: mailbox IS_VERSION %#x, WIFI_CTRL_NS %#x CTRL_S %#x STAT %#x, MEM_CONFIG0 %#x CONFIG1 %#x, "
++	    "ext regulator option %#x status %#x\n", rd(mbox, IS_VERSION), rd(pmu, WIFI_CTRL_NS), rd(pmu, WIFI_CTRL_S),
++	    rd(pmu, WIFI_STAT), rd(pmu, MEM_CONFIG0), rd(pmu, MEM_CONFIG1), rd(pmu, EXT_REG_OPTION), rd(pmu, EXT_REG_STATUS));
++
++	for (uint32_t off = 0; off < SHM_SIZE; off += 4) {
++		wr(shm, off, 0);
++	}
++	if ((error = load_firmware(&size))) {
++		printf("SWEET A8 WLBT: 2 load: %s: error %d (put the phone's /vendor/etc/wifi/mx140.bin there)\n", FW_PATH, error);
++		app_state("off", "WLBT firmware file missing (mx140.bin)");
++		goto out;
++	}
++	magic = rd(shm, 8);
++	runtime = rd(shm, 36);
++	entry = rd(shm, 40);
++	panic_off = rd(shm, 176);
++	for (int i = 0; i < (int)sizeof(build) - 1; i += 4) {
++		uint32_t w = rd(shm, 48 + (uint32_t)i);
++		memcpy(build + i, &w, 4);
++	}
++	build[sizeof(build) - 1] = '\0';
++	printf("SWEET A8 WLBT: 2 load: %u bytes, magic %.4s, runtime length %#x, entry %#x, panic record at %#x, build %s\n",
++	    size, (const char *)&magic, runtime, entry, panic_off, build);
++	if (memcmp(&magic, "smxf", 4) != 0 || runtime >= SHM_SIZE || runtime < size || panic_off >= runtime) {
++		printf("SWEET A8 WLBT: 2 load: not a firmware this probe understands; stopping\n");
++		goto out;
++	}
++
++	uint64_t tz = smc4(0x82000710u, 0, SHM_PA, SHM_SIZE);
++	printf("SWEET A8 WLBT: 3 TrustZone window for the shared memory: SMC returns %#llx\n", tz);
++
++	wr(pmu, MEM_CONFIG1, (SHM_PA & 0xfffffc000u) >> 12);
++	wr(pmu, MEM_CONFIG0, SHM_SIZE >> 12);
++	{
++		/* Stage 3b: the second window (BAAW1, BT-ABOX shared memory) Samsung's platform_mif_reset sets up next to the
++		 * main one; ios61's panic record shows the core in abort mode 250 ms after start without it. */
++		/* Not mapped or cleared: a second 4 MB ml_io_map panicked in kmem_alloc (ios62); the firmware does not
++		 * need the window zeroed. */
++		printf("SWEET A8 WLBT: 3b BT-ABOX window was CONFIG2 %#x CONFIG3 %#x; now %#x at %#x\n", rd(pmu, MEM_CONFIG2),
++		    rd(pmu, MEM_CONFIG3), BTABOX_SIZE, BTABOX_PA);
++		wr(pmu, MEM_CONFIG3, (BTABOX_PA & 0xfffffc000u) >> 12);
++		wr(pmu, MEM_CONFIG2, BTABOX_SIZE >> 12);
++	}
++	wr(pmu, BOOT_RST_CFG, 0);
++	for (int i = 0; i < 64; i++) {
++		wr(mbox, ISSR(i), 0);
++	}
++	wr(mbox, INTMR0, 0xffff0000u);
++	wr(mbox, INTMR1, 0x0000ffffu);
++	wr(mbox, INTCR0, 0xffff0000u);
++	wr(mbox, INTCR1, 0x0000ffffu);
++	uint32_t conf_at = mxconf_build(runtime);
++	printf("SWEET A8 WLBT: 4 configuration at %#x (%u bytes), mgmt in buf %#x idx %#x/%#x, log buf %#x, heap end %#x\n",
++	    conf_at, conf_len, mgmt_in.buf, mgmt_in.ridx, mgmt_in.widx, log_in.buf, heap_next);
++	wr(mbox, ISSR(0), entry);
++	wr(mbox, ISSR(1), conf_at);
++	wr(mbox, ISSR(2), 0xbcdeedcbu);
++	wr(mbox, ISSR(3), 0);
++	printf("SWEET A8 WLBT: 4 set up: MEM_CONFIG0 %#x CONFIG1 %#x, mailboxes %#x %#x %#x %#x\n", rd(pmu, MEM_CONFIG0),
++	    rd(pmu, MEM_CONFIG1), rd(mbox, ISSR(0)), rd(mbox, ISSR(1)), rd(mbox, ISSR(2)), rd(mbox, ISSR(3)));
++	report("before start", runtime, panic_off);
++
++	/* Stage 3c (xnu 0139): runs 61-63 panicked ~250 ms after start (R4 record v2, checksum good, panic code 4).
++	 * Samsung sends ACPM SET_FLAG right before reset release so BUCK2 is at WLBT's voltage; do the same.
++	 * The result is repeated in every watch line: the one-off line scrolls out of the 16 KB ramoops window (run 77). */
++	uint32_t fr[4] = { 0 };
++	int fe = sweet_a8_acpm_wlbt_flag(fr);
++	printf("SWEET A8 WLBT: 4c ACPM SET_FLAG (BUCK2 for WLBT): error %d, reply %#x %#x %#x %#x\n", fe, fr[0], fr[1],
++	    fr[2], fr[3]);
++	wr(pmu, EXT_REG_OPTION, rd(pmu, EXT_REG_OPTION) | 0x4u);
++	wr(pmu, WIFI_CTRL_NS, rd(pmu, WIFI_CTRL_NS) | (1u << 1));
++	wr(pmu, WIFI_CTRL_NS, rd(pmu, WIFI_CTRL_NS) & ~(1u << 2));
++	wr(pmu, WIFI_CTRL_S, rd(pmu, WIFI_CTRL_S) | (1u << 3));
++	printf("SWEET A8 WLBT: 5 started (PWRON, reset released, START)\n");
++	{
++		char d[200];
++
++		snprintf(d, sizeof(d), "radio core started; power flag %s (err %d)", fe == 0 ? "accepted" : "refused", fe);
++		app_state("starting", d);
++	}
++	int started = 0;
++	for (int t = 1; t <= 20; t++) {
++		char when[80], d[200];
++
++		sleep_ms(t <= 4 ? 250 : 1000);
++		snprintf(when, sizeof(when), "watch %d (SET_FLAG err %d, reply %#x %#x %#x %#x)", t, fe, fr[0], fr[1],
++		    fr[2], fr[3]);
++		report(when, runtime, panic_off);
++		uint32_t p0 = rd(shm, panic_off), p1 = rd(shm, panic_off + 4), p2 = rd(shm, panic_off + 8),
++		    p3 = rd(shm, panic_off + 12), mw = rd(shm, mgmt_in.widx);
++		if (p0 | p1 | p2 | p3) {
++			snprintf(d, sizeof(d), "radio firmware crashed at boot step %#x (record %08x %08x %08x %08x; power flag err %d)",
++			    rd(mbox2, ISSR(0)), p0, p1, p2, p3, fe);
++			app_state("off", d);
++		} else if (mw) {
++			snprintf(d, sizeof(d), "radio firmware running, %u messages from the core; starting Wi-Fi", mw);
++			app_state("on", d);
++			started = 1;
++			break;
++		} else {
++			snprintf(d, sizeof(d), "radio core started, waiting for its first message (%d of 20)", t);
++			app_state("starting", d);
++		}
++	}
++	if (started) {
++		wifi_run(panic_off);
++		goto out;
+ 	}
+ 	final_dump(panic_off);
+ 	wr(pmu, EXT_REG_OPTION, rd(pmu, EXT_REG_OPTION) & ~0x4u);
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,7 @@
+ bsd/dev/sweet_a8power.c			standard
+ bsd/dev/sweet_a8wlbt.c			standard
+ bsd/dev/sweet_a8acpm.c			standard
++bsd/dev/sweet_a8net.c			standard
+ bsd/dev/sweet_a8audio.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -22,4 +22,4 @@
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp             optional iokitcpp
+-
++iokit/Kernel/arm/SweetA8WiFi.cpp                                 optional iokitcpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -87,7 +87,15 @@
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"
+     "   },"
++#if defined(SWEET_JACKPOTLTE)
++    "   {"
++    "     'IOClass'         = IO80211SkywalkInterface;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = SweetA8WiFi;"
++    "     'IOMatchCategory' = IO80211SkywalkInterface;"
++    "   },"
+ #endif
++#endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+--- /dev/null
++++ b/bsd/dev/sweet_a8net.c
+@@ -0,0 +1,121 @@
++/* Copyright (c) 2026 Darin. MIT License (see LICENSE); keep this notice. Written by Claude (Anthropic) for the ios-sweet Galaxy A8 port. */
++/*
++ * Galaxy A8 (jackpotlte) Wi-Fi / Bluetooth control surface for the Sweet Connect app (apps/SweetConnect), xnu 0140.
++ *
++ * Two text sysctls, readable and writable by any process (the app runs as mobile):
++ *
++ *   kern.sweet_wifi   read:  "state <word> <detail>\n" then one "net <ssid>\t<rssi dBm>\t<secure 0|1>\t<connected 0|1>\n"
++ *                            per network found
++ *                     write: "on" | "off" | "scan" | "join <ssid>\t<passphrase>" | "leave"
++ *   kern.sweet_bt     read:  "state <word> <detail>\n" then one
++ *                            "dev <aa:bb:cc:dd:ee:ff>\t<name>\t<rssi dBm>\t<paired 0|1>\t<connected 0|1>\n" per device
++ *                     write: "on" | "off" | "scan" | "pair <addr>" | "connect <addr>" | "disconnect <addr>" | "forget <addr>"
++ *
++ * The radio (Samsung's WLBT core, sweet_a8wlbt.c) does not run yet, so for now this file only keeps the state text and
++ * the last command; the Wi-Fi and Bluetooth services will register their handlers here (sweet_a8net_set_handler) and
++ * publish results with sweet_a8net_publish. Passphrases are never logged.
++ */
++#if defined(SWEET_JACKPOTLTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/sysctl.h>
++#include <kern/locks.h>
++#include <kern/kalloc.h>
++
++#define NET_TEXT        8192
++#define NET_CMD         256
++
++typedef int (*sweet_a8net_handler_t)(const char *cmd);
++
++struct net_surface {
++	const char *name;
++	char text[NET_TEXT];
++	char last[NET_CMD];
++	sweet_a8net_handler_t handler;
++};
++
++static struct net_surface surf[2] = {
++	{ "wifi", "state off radio core not running yet (WLBT firmware does not start)\n", "", NULL },
++	{ "bt", "state off radio core not running yet (WLBT firmware does not start)\n", "", NULL },
++};
++static LCK_GRP_DECLARE(net_grp, "sweet_a8net");
++static LCK_MTX_DECLARE(net_mtx, &net_grp);
++
++void sweet_a8net_set_handler(int which, sweet_a8net_handler_t h);
++void sweet_a8net_publish(int which, const char *text);
++
++/* which: 0 Wi-Fi, 1 Bluetooth */
++void
++sweet_a8net_set_handler(int which, sweet_a8net_handler_t h)
++{
++	if (which == 0 || which == 1) {
++		lck_mtx_lock(&net_mtx);
++		surf[which].handler = h;
++		lck_mtx_unlock(&net_mtx);
++	}
++}
++
++void
++sweet_a8net_publish(int which, const char *text)
++{
++	if (which == 0 || which == 1) {
++		lck_mtx_lock(&net_mtx);
++		strlcpy(surf[which].text, text, sizeof(surf[which].text));
++		lck_mtx_unlock(&net_mtx);
++	}
++}
++
++static int
++net_sysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++	struct net_surface *s = &surf[arg2];
++	char cmd[NET_CMD];
++	sweet_a8net_handler_t h;
++	int error;
++
++	(void)oidp;
++	(void)arg1;
++	if (req->newptr == USER_ADDR_NULL) {
++		char *copy = kalloc_data(NET_TEXT, Z_WAITOK);
++		size_t len;
++		if (copy == NULL) {
++			return ENOMEM;
++		}
++		lck_mtx_lock(&net_mtx);
++		strlcpy(copy, s->text, NET_TEXT);
++		lck_mtx_unlock(&net_mtx);
++		len = strlen(copy) + 1;
++		error = SYSCTL_OUT(req, copy, len);
++		kfree_data(copy, NET_TEXT);
++		return error;
++	}
++	if (req->newlen == 0 || req->newlen >= sizeof(cmd)) {
++		return EINVAL;
++	}
++	memset(cmd, 0, sizeof(cmd));
++	error = SYSCTL_IN(req, cmd, req->newlen);
++	if (error) {
++		return error;
++	}
++	cmd[sizeof(cmd) - 1] = '\0';
++	lck_mtx_lock(&net_mtx);
++	strlcpy(s->last, cmd, sizeof(s->last));
++	h = s->handler;
++	lck_mtx_unlock(&net_mtx);
++	if (strncmp(cmd, "join ", 5) == 0) {
++		printf("SWEET A8 NET: %s: join (passphrase not logged)\n", s->name);
++	} else {
++		printf("SWEET A8 NET: %s: %s\n", s->name, cmd);
++	}
++	if (h == NULL) {
++		return EAGAIN;  /* the app shows "radio not running" from the state line */
++	}
++	return h(cmd);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweet_wifi, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, net_sysctl, "A", "Galaxy A8 Wi-Fi control (Sweet Connect)");
++SYSCTL_PROC(_kern, OID_AUTO, sweet_bt, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 1, net_sysctl, "A", "Galaxy A8 Bluetooth control (Sweet Connect)");
++#endif /* SWEET_JACKPOTLTE */
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetA8WiFi.cpp
+@@ -0,0 +1,316 @@
++/* Copyright (c) 2026 Darin. MIT License (see LICENSE); keep this notice. Written by Claude (Anthropic) for the ios-sweet Galaxy A8 port. */
++/*
++ * Galaxy A8 Wi-Fi as an Apple Wi-Fi interface (boot-arg a8wifi80211=1), stage 1.
++ *
++ * iOS 16's wifid waits for an IOKit service of class IO80211SkywalkInterface (IOServiceAddMatchingNotification), reads
++ * its BSD name, and IO80211.framework then binds to it: _Apple80211FindService matches IOInterfaceName == BSD name,
++ * Apple80211BindToInterfaceWithService calls IOServiceOpen(service, task, 0) and from then on every Apple80211 get/set
++ * is one IOConnectCallStructMethod(selector 0) with a 0x3c30-byte request (iOS 16.7 IO80211, read from the dsc):
++ *   +0x0000 u32 ioctl command: SIOCGA80211 0xc02869c9 (get) / SIOCSA80211 0x802869c8 (set)
++ *   +0x0004 u32 length of the inline data (1..0x3c00), else 0
++ *   +0x0008 the request's data, copied inline
++ *   +0x3c08 struct apple80211req { char ifname[16]; u32 type; u32 val; u32 len; void *data; }
++ * and the reply goes to the output structure: the caller's data buffer (len bytes) or, without one, req_val (4 bytes).
++ * The return value is handed back as the request's error.
++ *
++ * Here: the service is published when the A8's WLAN service is running (bsd/dev/sweet_a8wlbt.c publishes the resource
++ * SweetA8WiFi), named after en2, and requests go to sweet_a80211_request() in that file. Other selectors and the
++ * notification port are only logged for now (stage 1 is about learning what wifid asks).
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET_JACKPOTLTE)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSNumber.h>
++#include <sys/proc.h>
++#include <IOKit/IORegistryEntry.h>
++#include <libkern/c++/OSKext.h>
++
++extern "C" int sweet_a80211_request(int set, uint32_t type, uint32_t val, const void *in, uint32_t inlen,
++    void *out, uint32_t outcap, uint32_t *outlen);
++extern "C" void sweet_a80211_note(const char *what, uint32_t a, uint32_t b);
++extern "C" void sweet_a80211_ready(void);
++
++#define A80211_REQ_SIZE   0x3c30
++#define A80211_DATA_MAX   0x3c00
++#define A80211_REQ_OFF    0x3c08
++#define A80211_SIOCGA     0xc02869c9u
++#define A80211_SIOCSA     0x802869c8u
++
++/*
++ * xnu 0170: which IOServices keep IOKit busy. SystemConfiguration's __wait_for_IOKit_to_quiesce (behind
++ * SCNetworkInterfaceCopyAll) waits for configd's InterfaceNamer to see IOKit quiet; wifid hangs there on the A8.
++ * Printed with the test-reboot backtraces: the root's busy state and every service still busy.
++ */
++extern "C" void sweet_dump_iokit_busy(void);
++extern "C" void
++sweet_dump_iokit_busy(void)
++{
++	IOService *root = IOService::getServiceRoot();
++	IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
++	int shown = 0, busy = 0;
++
++	IOLog("SWEET BUSY: root busy %u\n", root ? root->getBusyState() : 0xffffffffu);
++	if (it == NULL) {
++		return;
++	}
++	OSObject *o;
++	while ((o = it->getNextObject()) != NULL) {
++		IOService *svc = OSDynamicCast(IOService, o);
++		if (svc == NULL || svc->getBusyState() == 0) {
++			continue;
++		}
++		busy++;
++		if (shown < 40) {
++			shown++;
++			IOLog("SWEET BUSY: %s (%s) busy %u%s\n", svc->getName(), svc->getMetaClass()->getClassName(),
++			    svc->getBusyState(), svc->isInactive() ? " inactive" : "");
++		}
++	}
++	it->release();
++	IOLog("SWEET BUSY: %d busy services\n", busy);
++}
++
++/*
++ * xnu 0171: the root keeps one busy count from StartIOKitMatching until the IOKit daemon (driverkitd on iOS)
++ * checks in through kext_request (OSKext: sendAllKextPersonalitiesToCatalog -> IOService::iokitDaemonLaunched).
++ * On the A8 that check-in never completes, so IOKit is never quiet, configd's InterfaceNamer never says so, and
++ * every SCNetworkInterfaceCopyAll (wifid, CoreWiFi) blocks in __wait_for_IOKit_to_quiesce. If the daemon has not
++ * checked in by then, do what its check-in does. OSKext's own path skips a second release once the daemon is
++ * marked active.
++ */
++extern "C" void sweet_iokit_daemon_fallback(void);
++extern "C" void
++sweet_iokit_daemon_fallback(void)
++{
++	if (OSKext::iokitDaemonActive()) {
++		IOLog("SWEET IOKIT: the IOKit daemon checked in; root busy %u\n", IOService::getServiceRoot()->getBusyState());
++		return;
++	}
++	IOLog("SWEET IOKIT: no IOKit daemon check-in; marking it launched (root busy %u)\n",
++	    IOService::getServiceRoot()->getBusyState());
++	OSKext::setIOKitDaemonActive();
++	OSKext::setDeferredLoadSucceeded(TRUE);
++	IOService::iokitDaemonLaunched();
++	IOLog("SWEET IOKIT: root busy now %u\n", IOService::getServiceRoot()->getBusyState());
++}
++
++/* Called from the Wi-Fi service thread once the radio's WLAN service runs: lets the personality below match. */
++extern "C" void
++sweet_a80211_ready(void)
++{
++	IOService::publishResource("SweetA8WiFi", kOSBooleanTrue);
++}
++
++class IO80211SkywalkInterface : public IOService {
++	OSDeclareDefaultStructors(IO80211SkywalkInterface);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IO80211SkywalkInterface, IOService);
++
++bool
++IO80211SkywalkInterface::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "SweetA80211UserClient");
++	setProperty("IOInterfaceName", "en2");
++	setProperty("BSD Name", "en2");
++	setProperty("IOInterfaceNamePrefix", "en");
++	setProperty("IOInterfaceUnit", 2ULL, 32);
++	setProperty("IO80211InterfaceRole", "Infrastructure");
++	setProperty("IOInterfaceType", 6ULL, 32);      /* IFT_ETHER */
++	registerService();
++	IOLog("SWEET 80211: IO80211SkywalkInterface en2 registered\n");
++	sweet_a80211_note("service", 0, 0);
++	return true;
++}
++
++class SweetA80211UserClient : public IOUserClient {
++	OSDeclareDefaultStructors(SweetA80211UserClient);
++
++	uint8_t *req = nullptr;
++	uint8_t *reply = nullptr;
++
++public:
++	bool initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetA80211UserClient, IOUserClient);
++
++bool
++SweetA80211UserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityToken, type, properties)) {
++		return false;
++	}
++	req = (uint8_t *)IOMallocZeroData(A80211_REQ_SIZE);
++	reply = (uint8_t *)IOMallocZeroData(A80211_DATA_MAX);
++	if (req == nullptr || reply == nullptr) {
++		return false;
++	}
++	sweet_a80211_note("open", type, (uint32_t)proc_selfpid());
++	return true;
++}
++
++void
++SweetA80211UserClient::free(void)
++{
++	if (req) {
++		IOFreeData(req, A80211_REQ_SIZE);
++	}
++	if (reply) {
++		IOFreeData(reply, A80211_DATA_MAX);
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++SweetA80211UserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetA80211UserClient::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon)
++{
++	(void)refCon;
++	sweet_a80211_note("notify-port", type, 0);
++	if (port != MACH_PORT_NULL) {
++		releaseNotificationPort(port);  /* not kept in stage 1; balances the caller's send right */
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetA80211UserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	uint32_t in_size = args->structureInputDescriptor != NULL ?
++	    (uint32_t)args->structureInputDescriptor->getLength() : args->structureInputSize;
++	uint32_t out_cap = args->structureOutputDescriptor != NULL ?
++	    (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
++
++	/*
++	 * Selector 1 (Apple80211BindToInterfaceWithService, after the DRIVER_VERSION check): no input, one output byte
++	 * that IO80211 stores as "use the user client when possible" (handle+0x5c1, which the get/set wrappers test).
++	 */
++	/*
++	 * Selector 5 (Apple80211EventMonitoringInitIOUC): "use the IOUC event pipe?" (mapped ring + async method).
++	 * Not implemented: answer no, so IO80211 reads events from its kernel event socket (xnu 0166/0172).
++	 */
++	if (selector == 5) {
++		uint8_t no = 0;
++		sweet_a80211_note("eventpipe", out_cap, 0);
++		if (args->structureOutputDescriptor != NULL) {
++			IOMemoryDescriptor *md = args->structureOutputDescriptor;
++			if (md->prepare(kIODirectionIn) != kIOReturnSuccess) {
++				return kIOReturnVMError;
++			}
++			md->writeBytes(0, &no, 1);
++			md->complete(kIODirectionIn);
++			args->structureOutputDescriptorSize = 1;
++		} else if (args->structureOutput != NULL && args->structureOutputSize >= 1) {
++			*(uint8_t *)args->structureOutput = no;
++			args->structureOutputSize = 1;
++		}
++		return kIOReturnSuccess;
++	}
++	if (selector == 1) {
++		uint8_t yes = 1;
++		sweet_a80211_note("useiouc", out_cap, 0);
++		if (args->structureOutputDescriptor != NULL) {
++			IOMemoryDescriptor *md = args->structureOutputDescriptor;
++			if (md->prepare(kIODirectionIn) != kIOReturnSuccess) {
++				return kIOReturnVMError;
++			}
++			md->writeBytes(0, &yes, 1);
++			md->complete(kIODirectionIn);
++			args->structureOutputDescriptorSize = 1;
++		} else if (args->structureOutput != NULL && args->structureOutputSize >= 1) {
++			*(uint8_t *)args->structureOutput = yes;
++			args->structureOutputSize = 1;
++		}
++		return kIOReturnSuccess;
++	}
++	if (selector != 0 || in_size < A80211_REQ_OFF + 24) {
++		sweet_a80211_note("selector", selector, in_size);
++		return kIOReturnUnsupported;
++	}
++	if (in_size > A80211_REQ_SIZE) {
++		in_size = A80211_REQ_SIZE;
++	}
++	bzero(req, A80211_REQ_SIZE);
++	if (args->structureInputDescriptor != NULL) {
++		/* out-of-line (> 4 KB) structures arrive unwired: prepare() before touching them (else IOGMD panics) */
++		IOMemoryDescriptor *md = args->structureInputDescriptor;
++		if (md->prepare(kIODirectionOut) != kIOReturnSuccess) {
++			return kIOReturnVMError;
++		}
++		IOByteCount got = md->readBytes(0, req, in_size);
++		md->complete(kIODirectionOut);
++		if (got != in_size) {
++			return kIOReturnBadArgument;
++		}
++	} else {
++		bcopy(args->structureInput, req, in_size);
++	}
++
++	uint32_t cmd = *(uint32_t *)(req + 0);
++	uint32_t inlen = *(uint32_t *)(req + 4);
++	uint32_t type = *(uint32_t *)(req + A80211_REQ_OFF + 16);
++	uint32_t val = *(uint32_t *)(req + A80211_REQ_OFF + 20);
++	if (inlen > A80211_DATA_MAX) {
++		inlen = 0;
++	}
++	if (cmd != A80211_SIOCGA && cmd != A80211_SIOCSA) {
++		sweet_a80211_note("command", cmd, type);
++		return kIOReturnBadArgument;
++	}
++	if (out_cap > A80211_DATA_MAX) {
++		out_cap = A80211_DATA_MAX;
++	}
++	bzero(reply, out_cap);
++	/* gets usually pass their (zeroed) buffer in as well: start from it so partial answers keep the caller's version */
++	if (inlen) {
++		bcopy(req + 8, reply, MIN(inlen, out_cap));
++	}
++	uint32_t outlen = 0;
++	int err = sweet_a80211_request(cmd == A80211_SIOCSA, type, val, req + 8, inlen, reply, out_cap, &outlen);
++	if (err == 0 && outlen) {
++		if (outlen > out_cap) {
++			outlen = out_cap;
++		}
++		if (args->structureOutputDescriptor != NULL) {
++			IOMemoryDescriptor *md = args->structureOutputDescriptor;
++			if (md->prepare(kIODirectionIn) != kIOReturnSuccess) {
++				return kIOReturnVMError;
++			}
++			md->writeBytes(0, reply, outlen);
++			md->complete(kIODirectionIn);
++			args->structureOutputDescriptorSize = outlen;
++		} else {
++			bcopy(reply, args->structureOutput, outlen);
++			args->structureOutputSize = outlen;
++		}
++	} else if (args->structureOutputDescriptor == NULL) {
++		args->structureOutputSize = err == 0 ? 0 : args->structureOutputSize;
++	}
++	return (IOReturn)err;
++}
++#endif /* SWEET_JACKPOTLTE */

@@ -1,0 +1,295 @@
+diff --git a/bsd/dev/sweet_a8acpm.c b/bsd/dev/sweet_a8acpm.c
+--- a/bsd/dev/sweet_a8acpm.c
++++ b/bsd/dev/sweet_a8acpm.c
+@@ -19,7 +19,7 @@
+  *   rx_indr_buf_base, rx_indr_buf_size, tx_rear, tx_front, tx_base, q_len, q_elem_size, credit,
+  *   mbox_addr }, ap_poll } (18 u32). The AP sends on the rx_* queue and reads replies on the tx_* queue;
+  *   cmd[0] carries a sequence number (1..63) at bits 21:16 which the reply repeats.
+- *   DVFS: channel 5, cmd = { domain, kHz, 0 = FREQ_REQ | 1 = FREQ_GET, 0 }; domains 0 MIF (memory bus),
++ *   DVFS: channel 4 (the "samsung,exynos-acpm" node, as cal-if uses it), cmd = { domain, kHz, 0 = FREQ_REQ | 1 = FREQ_GET, 0 }; domains 0 MIF (memory bus),
+  *   1 INT, 2 CPUCL0 (A73s), 3 CPUCL1 (A53s), 4 G3D, 5 FSYS, 6 CAM, 7 DISP, 8 AUD.
+  *   Tables (live DT): A53 208..1690 MHz, A73 520..2184 MHz, MIF up to 1794 MHz, G3D up to 1300 MHz with
+  *   gpu_max_clock 1100 MHz.
+@@ -53,7 +53,10 @@
+ #define INTCR1          0x20u
+ #define INTSR1          0x28u
+ #define CH_MFD          2
+-#define CH_DVFS         5
++#define CH_CORE         4       /* the "acpm" node: owned by the ACPM framework (run 81: owner 1); loopback, plugin attach */
++#define CH_FVP          5       /* the "acpm_dvfs" node: owned by plugin 3 exynos7885_acpm_fvp (run 81: owner 8) */
++static int ch_dvfs = CH_CORE;  /* DVFS requests; the fvp plugin's first request channel once it is attached */
++static int fvp_ch[4], n_fvp_ch;
+ #define FREQ_REQ        0
+ #define FREQ_GET        1
+ #define TYPE_CODEC      7
+@@ -106,6 +109,143 @@
+ 	return 0;
+ }
+ 
++static int acpm_send(int i, uint32_t *cmd);
++
++static uint8_t
++s_rd8(uint32_t off)
++{
++	return (uint8_t)(s_rd(off & ~3u) >> (8 * (off & 3u)));
++}
++
++/*
++ * xnu 0139, run 80: every DVFS request on channel 4 is consumed (send rear catches up) but never answered, and ACPM's
++ * own log shows fw_ipc returning 0xffffffff. Samsung's acpm.c plugins_init() attaches "dynamic plugins" (struct plugin,
++ * fw_header/common.h: id, base_addr, acpm_ops, plugin_ops, extern_func_mask, timer{period, multiplier}, u8 is_attached,
++ * size, u8 stay_attached, fw_name = 44 bytes) and reads the DVFS plugin's fvmap; booting from S-Boot nobody does.
++ * Dump the plugin table and the channel owners, and run Samsung's IPC loopback test (cmd0 = 1 << 23 | 3 << 26).
++ */
++static void
++acpm_dump_plugins(void)
++{
++	uint32_t np = s_rd(INITDATA + 4), pl = s_rd(INITDATA), nc = s_rd(INITDATA + 12), cb = s_rd(INITDATA + 8);
++	uint32_t cmd[16] = { (1u << 23) | (3u << 26), 0, 0, 0 };
++	int e;
++
++	printf("SWEET ACPM: plugin table at %#x, %u plugins\n", pl, np);
++	for (uint32_t i = 0; i < np && i < 16 && pl && pl + 44 * (i + 1) <= SRAM_SIZE; i++) {
++		uint32_t p = pl + 44 * i, fn = s_rd(p + 40);
++		char name[33];
++		unsigned n = 0;
++
++		if (fn && fn < SRAM_SIZE - 32) {
++			for (; n < 32; n++) {
++				uint8_t c = s_rd8(fn + n);
++				if (c == 0) {
++					break;
++				}
++				name[n] = (c >= 32 && c < 127) ? (char)c : '?';
++			}
++		}
++		name[n] = 0;
++		printf("SWEET ACPM: plugin %u: id %u base %#x ops %#x/%#x mask %#x timer %u/%u attached %u size %#x stay %u name '%s'\n",
++		    i, s_rd(p), s_rd(p + 4), s_rd(p + 8), s_rd(p + 12), s_rd(p + 16), s_rd(p + 20), s_rd(p + 24),
++		    s_rd8(p + 28), s_rd(p + 32), s_rd8(p + 36), name);
++	}
++	for (uint32_t i = 0; i < nc && i < 16 && cb && cb + 72 * (i + 1) <= SRAM_SIZE; i++) {
++		uint32_t c = cb + 72 * i;
++		printf("SWEET ACPM: channel entry %u: id %u field %#x owner %d type %u ap_poll %u\n", i, s_rd(c), s_rd(c + 4),
++		    (int)s_rd(c + 8), s_rd(c + 12), s_rd(c + 68));
++	}
++	e = acpm_send(CH_CORE, cmd);
++	printf("SWEET ACPM: loopback test on channel %d: error %d, reply %#x %#x %#x %#x\n", CH_CORE, e, cmd[0], cmd[1],
++	    cmd[2], cmd[3]);
++}
++
++extern int IODTGetLoaderInfo(const char *key, void **infoAddr, int *infoSize);
++
++/*
++ * Run 81: plugin 3 'exynos7885_acpm_fvp.fw' (stay 1, attached 0, base 0x7801, size 0x3000) owns the DVFS channels
++ * (0, 1, 5, 6, 8: owner 8), so every DVFS request on the framework's channel 4 was refused (fw_ipc -1) and the WLBT
++ * firmware never got SET_FLAG. Samsung's acpm.c plugins_init(): copy the plugin's firmware to SRAM + (base & ~1), then
++ * attach it on the "acpm" channel with cmd0 = 1 << 25 (DP_A) | id << 26. The firmware is built into Samsung's kernel
++ * (CONFIG_EXTRA_FIRMWARE, 12288 bytes); our boot image carries it as the blob "SweetACPMFVP" (mkpayload --blob, never
++ * in git). DVFS requests then go to channel 5 (the "acpm_dvfs" node), if its queue looks sane after the attach.
++ */
++static void
++acpm_attach_plugins(void)
++{
++	uint32_t np = s_rd(INITDATA + 4), pl = s_rd(INITDATA);
++	void *bpa = NULL;
++	int bsz = 0;
++	const uint8_t *blob = NULL;
++
++	if (IODTGetLoaderInfo("SweetACPMFVP", &bpa, &bsz) == 0 && bsz > 0) {
++		blob = (const uint8_t *)ml_static_ptovirt((vm_offset_t)bpa);
++	}
++	for (uint32_t i = 0; i < np && i < 16 && pl && pl + 44 * (i + 1) <= SRAM_SIZE; i++) {
++		uint32_t p = pl + 44 * i, id = s_rd(p), base = s_rd(p + 4) & ~1u, size = s_rd(p + 32), fn = s_rd(p + 40);
++		uint32_t cmd[16] = { 0 };
++		char name[33];
++		unsigned n = 0;
++		int e;
++
++		if (!(s_rd8(p + 28) == 0 && s_rd8(p + 36) == 1)) {
++			continue;
++		}
++		if (fn && fn < SRAM_SIZE - 32) {
++			for (; n < 32; n++) {
++				uint8_t c = s_rd8(fn + n);
++				if (c == 0) {
++					break;
++				}
++				name[n] = (c >= 32 && c < 127) ? (char)c : '?';
++			}
++		}
++		name[n] = 0;
++		int fvp = 0;
++		for (unsigned k = 0; k + 3 <= n; k++) {     /* no strstr in the kernel (build #113) */
++			if (name[k] == 'f' && name[k + 1] == 'v' && name[k + 2] == 'p') {
++				fvp = 1;
++			}
++		}
++		if (!fvp) {
++			printf("SWEET ACPM: plugin %u '%s' wants loading; no firmware for it here\n", i, name);
++			continue;
++		}
++		if (blob == NULL) {
++			printf("SWEET ACPM: plugin %u '%s' wants loading; no SweetACPMFVP blob in this boot image\n", i, name);
++			continue;
++		}
++		if (base == 0 || (bsz & 3) != 0 || (uint32_t)bsz > size || base + (uint32_t)bsz > SRAM_SIZE) {
++			printf("SWEET ACPM: plugin %u '%s': blob %d bytes does not fit (base %#x size %#x)\n", i, name, bsz, base, size);
++			continue;
++		}
++		for (uint32_t o = 0; o < (uint32_t)bsz; o += 4) {
++			uint32_t w;
++			memcpy(&w, blob + o, 4);
++			s_wr(base + o, w);
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		cmd[0] = (1u << 25) | (id << 26);
++		e = acpm_send(CH_CORE, cmd);
++		printf("SWEET ACPM: plugin %u '%s': %d bytes loaded at %#x, attach (id %u): error %d, reply %#x %#x; attached now %u\n",
++		    i, name, bsz, base, id, e, cmd[0], cmd[1], s_rd8(p + 28));
++	}
++	/* ios82 (run 66): the fvp plugin attached, but channel 5 is type 2 with a 1-entry queue, so front + 1 == rear always
++	 * ("queue full"). Use the plugin's own type-1 (AP request, polled) channels instead: owner == 1 << plugin id. */
++	uint32_t chans = s_rd(INITDATA + 8), apmax = s_rd(INITDATA + 24);
++	for (uint32_t i = 0; i < apmax && i < 8 && n_fvp_ch < 4 && chans && chans + 72 * (i + 1) <= SRAM_SIZE; i++) {
++		uint32_t c = chans + 72 * i;
++		if (s_rd(c + 8) == (1u << 3) && s_rd(c + 12) == 1 && chan_setup((int)i) == 0 && ch[i].len > 1) {
++			fvp_ch[n_fvp_ch++] = (int)i;
++		}
++	}
++	if (n_fvp_ch) {
++		ch_dvfs = fvp_ch[0];
++	}
++	printf("SWEET ACPM: DVFS requests go to channel %d (%d fvp request channels)\n", ch_dvfs, n_fvp_ch);
++}
++
+ static int
+ acpm_init(void)
+ {
+@@ -121,10 +261,13 @@
+ 	}
+ 	printf("SWEET ACPM: framework: plugins %u, channels %u, ap channels %u, INTSR1 %#x\n",
+ 	    s_rd(INITDATA + 4), s_rd(INITDATA + 12), s_rd(INITDATA + 24), *(volatile uint32_t *)(mbox + INTSR1));
+-	if (chan_setup(CH_MFD) || chan_setup(CH_DVFS)) {
++	if (chan_setup(CH_MFD) || chan_setup(CH_CORE)) {
+ 		return ENXIO;
+ 	}
+ 	acpm_ready = 1;
++	acpm_dump_plugins();
++	acpm_attach_plugins();
++	acpm_dump_plugins();
+ 	return 0;
+ }
+ 
+@@ -184,8 +327,8 @@
+ 		}
+ 		now = mach_absolute_time();
+ 		if (now - t0 > limit) {
+-			printf("SWEET ACPM: channel %d: no reply to seq %u (reply rear %u front %u, INTSR1 %#x)\n",
+-			    i, seq, rear, front, *(volatile uint32_t *)(mbox + INTSR1));
++			printf("SWEET ACPM: channel %d: no reply to seq %u (reply rear %u front %u, send rear %u front %u, INTSR1 %#x)\n",
++			    i, seq, rear, front, s_rd(c->send.rear), s_rd(c->send.front), *(volatile uint32_t *)(mbox + INTSR1));
+ 			return ETIMEDOUT;
+ 		}
+ 	}
+@@ -195,7 +338,7 @@
+ dvfs(uint32_t domain, uint32_t khz, uint32_t func, uint32_t *out)
+ {
+ 	uint32_t cmd[16] = { domain, khz, func, 0 };
+-	int e = acpm_send(CH_DVFS, cmd);
++	int e = acpm_send(ch_dvfs, cmd);
+ 	if (out != NULL) {
+ 		*out = cmd[1];
+ 	}
+@@ -237,7 +380,46 @@
+ 
+ static const char *const names[9] = { "MIF", "INT", "A73", "A53", "G3D", "FSYS", "CAM", "DISP", "AUD" };
+ 
++/*
++ * ACPM's own log ring (framework +52 rear, +56 front, +60 base, +64 entry size, +68 length).
++ * Entry: header (id [31:29], time index, systick [22:0]), text (size - 8 bytes), value. Read only.
++ */
+ static void
++acpm_log_dump(void)
++{
++	/* run 71: +52/+56 hold the SRAM offsets of the rear/front indices (0x5408, 0x540c), as Linux's acpm.c maps them */
++	uint32_t fw = INITDATA, rp = s_rd(fw + 52), fp = s_rd(fw + 56), base = s_rd(fw + 60);
++	uint32_t size = s_rd(fw + 64), len = s_rd(fw + 68), front;
++
++	if (rp >= SRAM_SIZE || fp >= SRAM_SIZE) {
++		printf("SWEET ACPM: log pointers %#x/%#x out of range\n", rp, fp);
++		return;
++	}
++	front = s_rd(fp);
++	printf("SWEET ACPM: log rear %u front %u base %#x entry %u x %u\n", s_rd(rp), front, base, size, len);
++	if (len == 0 || len > 4096 || size < 12 || size > 64 || front >= len || base + size * len > SRAM_SIZE) {
++		return;
++	}
++	for (uint32_t k = 0; k < 48 && k < len; k++) {
++		uint32_t e = (front + len - 48 + k) % len, at = base + size * e;
++		char text[64];
++		uint32_t h = s_rd(at), t = 0;
++
++		for (uint32_t w = 4; w < size - 4; w += 4) {
++			uint32_t v = s_rd(at + w);
++			for (int b = 0; b < 4; b++) {
++				char ch8 = (char)(v >> (8 * b));
++				text[t++] = (ch8 >= 32 && ch8 < 127) ? ch8 : (ch8 ? '.' : ' ');
++			}
++		}
++		text[t] = 0;
++		if (h != 0) {
++			printf("SWEET ACPM: log %u: id %u tick %u [%s] %#x\n", e, h >> 29, h & 0x7fffff, text, s_rd(at + size - 4));
++		}
++	}
++}
++
++static void
+ dvfs_report(const char *when)
+ {
+ 	char line[200];
+@@ -266,6 +448,7 @@
+ 		return;
+ 	}
+ 	dvfs_report("now");
++	acpm_log_dump();
+ 
+ 	/* Audio, step 1 (look): the codec's first 16 registers through ACPM, read only. */
+ 	for (uint8_t r = 0; r < 16; r++) {
+@@ -334,4 +517,36 @@
+ 	}
+ 	return (cmd[1] >> 24) & 0xff ? EIO : 0;
+ }
++/*
++ * xnu 0139: Samsung's platform_mif_reset calls exynos_acpm_set_flag() immediately before WLBT reset release, "to ensure
++ * BUCK2 gets the right voltage" (cal-if/acpm_dvfs.c: DVFS channel, cmd { 7, 1, SET_FLAG = 6, 0 }, reply wanted).
++ */
++int sweet_a8_acpm_wlbt_flag(uint32_t *reply);
++int
++sweet_a8_acpm_wlbt_flag(uint32_t *reply)
++{
++	uint32_t cmd[16] = { 7, 1, 6, 0 };
++	int e;
++
++	if (acpm_init()) {
++		return ENXIO;
++	}
++	e = acpm_send(ch_dvfs, cmd);
++	for (int k = 0; e != 0 && k < n_fvp_ch; k++) {       /* which fvp channel cal-if uses is not known yet: try each */
++		if (fvp_ch[k] == ch_dvfs) {
++			continue;
++		}
++		uint32_t c2[16] = { 7, 1, 6, 0 };
++		e = acpm_send(fvp_ch[k], c2);
++		printf("SWEET ACPM: SET_FLAG on channel %d: error %d, reply %#x %#x %#x %#x\n", fvp_ch[k], e, c2[0], c2[1],
++		    c2[2], c2[3]);
++		if (e == 0) {
++			memcpy(cmd, c2, sizeof(c2));
++		}
++	}
++	for (int i = 0; i < 4; i++) {
++		reply[i] = cmd[i];
++	}
++	return e;
++}
+ #endif /* SWEET_JACKPOTLTE */

@@ -1,0 +1,194 @@
+diff --git a/bsd/dev/sweet_a8input.c b/bsd/dev/sweet_a8input.c
+--- a/bsd/dev/sweet_a8input.c
++++ b/bsd/dev/sweet_a8input.c
+@@ -28,6 +28,8 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern void sweet_a8_vibrate(unsigned ms);  /* sweet_a8power.c (xnu 0994) */
++static unsigned a8_buzz_ms;                 /* boot-arg sweetbuzz=MS: a buzz on every key press */
+ void sweet_a8_input_init(void);
+ 
+ #define A8_ALIVE_PA     0x11cb0000u     /* gpa0 +0x40, gpa1 +0x60 */
+@@ -115,6 +117,9 @@
+ 			state[k] = now[k];
+ 			printf("SWEET A8 KEYS: key=%d down=%d gpa1=%#x\n", k, now[k], dat);
+ 			sweet_hid_key(k, now[k]);
++			if (now[k] && a8_buzz_ms) {
++				sweet_a8_vibrate(a8_buzz_ms);
++			}
+ 		}
+ 	}
+ 	/* Both volume keys held = Home; released when either goes up. */
+@@ -360,6 +365,7 @@
+ 	thread_t thread;
+ 
+ 	(void)PE_parse_boot_argn("sweetkeys", &keys, sizeof(keys));
++	(void)PE_parse_boot_argn("sweetbuzz", &a8_buzz_ms, sizeof(a8_buzz_ms));
+ 	if (!keys) {
+ 		printf("SWEET A8 KEYS: input disabled (sweetkeys=0)\n");
+ 		return;
+diff --git a/bsd/dev/sweet_a8power.c b/bsd/dev/sweet_a8power.c
+--- a/bsd/dev/sweet_a8power.c
++++ b/bsd/dev/sweet_a8power.c
+@@ -20,6 +20,11 @@
+  * The battery side only reads the chips. The only writes outside the SoC's own clock gates and
+  * pins are the motor's, and only with the boot-arg a8motor=MS (a buzz of MS milliseconds, at most
+  * 1000, once, when the battery service starts): a test that the motor answers.
++ *
++ * xnu 0994: sweet_a8_vibrate(ms) runs the motor for ms (1..1000) without blocking the caller (a thread
++ * call turns it on, a second one off; a new request while it runs only moves the stop time), and one
++ * lock serializes I2C0 between the motor and the battery reads. Boot-arg sweetbuzz=MS: a buzz of MS on
++ * every hardware key press (sweet_a8input.c), feedback until iOS's own haptics come with the audio port.
+  */
+ #if defined(SWEET_JACKPOTLTE)
+ #include <sys/param.h>
+@@ -28,9 +33,12 @@
+ #include <kern/clock.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <kern/locks.h>
++#include <kern/thread_call.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int sweet_a8_power_init(void);
++void sweet_a8_vibrate(unsigned ms);
+ int sweet_a8_power_read(unsigned *centipercent, unsigned *mv, int *ma, uint8_t *chg0, uint8_t *chg1);
+ extern void sweet_a8_wlbt_init(void);       /* sweet_a8wlbt.c: the Wi-Fi/Bluetooth probe, a8wlbt=1 */
+ 
+@@ -73,6 +81,12 @@
+ 
+ static vm_offset_t top, peri, i2c0, i2c1, pwm;
+ static int ready;
++static LCK_GRP_DECLARE(a8pw_grp, "sweet_a8power");
++static LCK_MTX_DECLARE(a8pw_lock, &a8pw_grp);       /* I2C0/I2C1 and the motor state */
++static thread_call_t motor_on_call, motor_off_call;
++static uint32_t motor_gcon;                         /* gpg0 con before the motor took gpg0-1 */
++static int motor_running;
++static uint64_t motor_until;                        /* absolute time the motor stops */
+ 
+ static uint32_t
+ rd(vm_offset_t base, uint32_t off)
+@@ -181,6 +195,82 @@
+ /* ---- the motor ---- */
+ 
+ static void
++motor_start_locked(void)
++{
++	uint32_t gcon;
++
++	wr(peri, GATE_PWM, rd(peri, GATE_PWM) | GATE_ON);
++	gcon = rd(top, GPG0 + GPIO_CON);
++	motor_gcon = gcon;
++	wr(top, GPG0 + GPIO_CON, (gcon & ~0xf0u) | 0x20u);     /* gpg0-1: TOUT0 */
++	wr(pwm, TCFG0, (rd(pwm, TCFG0) & ~0xffu) | 99u);
++	wr(pwm, TCFG1, rd(pwm, TCFG1) & ~0xfu);
++	wr(pwm, TCNTB0, 4808);
++	wr(pwm, TCMPB0, 2404);
++	wr(pwm, TCON, (rd(pwm, TCON) & ~0x1fu) | 0x2u);         /* manual update */
++	wr(pwm, TCON, (rd(pwm, TCON) & ~0x1fu) | 0x9u);         /* auto-reload, start */
++	(void)reg_write(i2c0, HAPTIC_ADDR, 0x0e, 0x20);         /* external PWM */
++	(void)reg_write(i2c0, HAPTIC_ADDR, 0x0e, 0x21);         /* motor on */
++}
++
++static void
++motor_stop_locked(void)
++{
++	(void)reg_write(i2c0, HAPTIC_ADDR, 0x0e, 0x20);         /* motor off */
++	wr(pwm, TCON, rd(pwm, TCON) & ~0x1fu);
++	wr(top, GPG0 + GPIO_CON, motor_gcon);
++}
++
++static void
++motor_on_fn(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	lck_mtx_lock(&a8pw_lock);
++	if (!motor_running) {
++		motor_start_locked();
++		motor_running = 1;
++	}
++	uint64_t until = motor_until;
++	lck_mtx_unlock(&a8pw_lock);
++	thread_call_enter_delayed(motor_off_call, until);
++}
++
++static void
++motor_off_fn(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	lck_mtx_lock(&a8pw_lock);
++	if (motor_running && mach_absolute_time() + 1000 >= motor_until) {
++		motor_stop_locked();
++		motor_running = 0;
++	} else if (motor_running) {
++		uint64_t until = motor_until;           /* extended while it ran */
++		lck_mtx_unlock(&a8pw_lock);
++		thread_call_enter_delayed(motor_off_call, until);
++		return;
++	}
++	lck_mtx_unlock(&a8pw_lock);
++}
++
++void
++sweet_a8_vibrate(unsigned ms)
++{
++	uint64_t until;
++
++	if (!ready || !motor_on_call || ms == 0) {
++		return;
++	}
++	if (ms > 1000) {
++		ms = 1000;
++	}
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &until);
++	lck_mtx_lock(&a8pw_lock);
++	if (until > motor_until || !motor_running) {
++		motor_until = until;
++	}
++	lck_mtx_unlock(&a8pw_lock);
++	thread_call_enter(motor_on_call);
++}
++
++static void
+ motor_buzz(unsigned ms)
+ {
+ 	uint8_t mode = 0, after = 0;
+@@ -225,9 +315,22 @@
+ 	if (!ready) {
+ 		return ENXIO;
+ 	}
+-	if ((error = reg_read(i2c0, FG_ADDR, 0x08, soc, 2)) || (error = reg_read(i2c0, FG_ADDR, 0x04, vbat, 2)) ||
+-	    (error = reg_read(i2c0, FG_ADDR, 0x06, cur, 2)) || (error = reg_read(i2c1, CHG_ADDR, 0x0a, chg0, 1)) ||
+-	    (error = reg_read(i2c1, CHG_ADDR, 0x0b, chg1, 1))) {
++	lck_mtx_lock(&a8pw_lock);
++	error = reg_read(i2c0, FG_ADDR, 0x08, soc, 2);
++	if (!error) {
++		error = reg_read(i2c0, FG_ADDR, 0x04, vbat, 2);
++	}
++	if (!error) {
++		error = reg_read(i2c0, FG_ADDR, 0x06, cur, 2);
++	}
++	if (!error) {
++		error = reg_read(i2c1, CHG_ADDR, 0x0a, chg0, 1);
++	}
++	if (!error) {
++		error = reg_read(i2c1, CHG_ADDR, 0x0b, chg1, 1);
++	}
++	lck_mtx_unlock(&a8pw_lock);
++	if (error) {
+ 		return error;
+ 	}
+ 	raw = (uint16_t)(soc[0] | soc[1] << 8);
+@@ -278,9 +381,13 @@
+ 	if (e0 || e1) {
+ 		return ENXIO;
+ 	}
++	motor_on_call = thread_call_allocate_with_options(motor_on_fn, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++	motor_off_call = thread_call_allocate_with_options(motor_off_fn, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+ 	ready = 1;
+ 	if (PE_parse_boot_argn("a8motor", &buzz, sizeof(buzz)) && buzz > 0) {
++		lck_mtx_lock(&a8pw_lock);
+ 		motor_buzz(buzz > 1000 ? 1000 : buzz);
++		lck_mtx_unlock(&a8pw_lock);
+ 	}
+ 	return 0;
+ }

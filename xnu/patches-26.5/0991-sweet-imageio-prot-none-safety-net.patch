@@ -1,0 +1,45 @@
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -927,6 +927,41 @@
+ 
+ 	assert(codeCnt > 0);
+ #if defined(SWEET)
++	/*
++	 * xnu26 0991: safety net for SpringBoard's crash loop. CoreGraphics (CGImageTextureData) reads the start of an
++	 * ImageIO buffer (user tag VM_MEMORY_IMAGEIO, 70) that is still VM_PROT_NONE -- ImageIO reserves it and opens it once
++	 * its decode is done, which on the A8 apparently never happens -- and every such read was a SIGBUS that restarted
++	 * SpringBoard (r26-tour15..crashtest, ~15 per 12 minutes). Such a region whose maximum protection allows reading is
++	 * opened read/write here and the access retried: the image reads as zeros (blank) instead of killing SpringBoard.
++	 */
++	if (exception == EXC_BAD_ACCESS && codeCnt > 1 && code[0] == KERN_PROTECTION_FAILURE && task != kernel_task) {
++		static int sweet_imageio_opened;
++		vm_map_t map = current_map();
++		vm_map_offset_ut at_u = (vm_map_offset_ut)code[1];
++		vm_map_size_ut size_u = 0;
++		vm_region_basic_info_data_64_t basic;
++		mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
++		mach_port_t obj = MACH_PORT_NULL;
++		vm_region_extended_info_data_t ext;
++		mach_msg_type_number_t ecount = VM_REGION_EXTENDED_INFO_COUNT;
++		vm_map_offset_ut eat_u = (vm_map_offset_ut)code[1];
++		vm_map_size_ut esize_u = 0;
++		if (sweet_imageio_opened < 256 &&
++		    vm_map_region(map, &at_u, &size_u, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&basic, &count, &obj) == KERN_SUCCESS &&
++		    vm_map_region(map, &eat_u, &esize_u, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&ext, &ecount, &obj) == KERN_SUCCESS &&
++		    (uint64_t)at_u <= code[1] && code[1] < (uint64_t)at_u + (uint64_t)size_u && (uint64_t)eat_u == (uint64_t)at_u &&
++		    ext.user_tag == VM_MEMORY_IMAGEIO && basic.protection == VM_PROT_NONE && (basic.max_protection & VM_PROT_READ)) {
++			vm_prot_t want = VM_PROT_READ | (basic.max_protection & VM_PROT_WRITE);
++			kern_return_t kr = vm_map_protect(map, at_u, (vm_map_offset_ut)((uint64_t)at_u + (uint64_t)size_u), FALSE, want);
++			extern void sweet_logf(const char *fmt, ...);
++			sweet_logf("SWEET IMAGEIO: opened 0x%llx-0x%llx prot %d for a read at 0x%llx: %d\n", (unsigned long long)at_u,
++			    (unsigned long long)((uint64_t)at_u + (uint64_t)size_u), want, (unsigned long long)code[1], kr);
++			if (kr == KERN_SUCCESS) {
++				sweet_imageio_opened++;
++				return KERN_SUCCESS;     /* back to user space, the access runs again */
++			}
++		}
++	}
+ 	{
+ 		extern void proc_selfname(char *buf, int size);
+ 		extern int proc_selfpid(void);

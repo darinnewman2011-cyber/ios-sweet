@@ -1,0 +1,24 @@
+--- a/bsd/dev/sweet_sample.c	2026-11-25 20:11:48
++++ b/bsd/dev/sweet_sample.c	2026-11-25 20:11:48
+@@ -229,6 +229,21 @@
+ 		sweet_ring_to_file();
+ 		(void)tsleep(&chan, PZERO, "sweetsmp", 20 * hz);
+ 	}
++	/* xnu 0961: keep the log on the root for the whole boot (it stopped at ~840 s, so nothing of a long first
++	 * boot -- shader compiles, app cache rebuild, the first frames -- reached the Mac). Every 60 s the ring goes
++	 * to the file; every 3 minutes the processes are sampled and a screenshot taken, in 10 rotating slots
++	 * (sweetshot-40..49) so the root does not fill up. */
++	for (int i = 40;; i++) {
++		if ((i - 40) % 3 == 0) {
++			{ extern void sweet_logf(const char *fmt, ...); sweet_logf("SMP --- sample %d\n", i); }
++			sweet_screenshot(40 + ((i - 40) / 3) % 10);
++			if (sample) {
++				proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
++			}
++		}
++		sweet_ring_to_file();
++		(void)tsleep(&chan, PZERO, "sweetsmp", 60 * hz);
++	}
+ }
+ 
+ void

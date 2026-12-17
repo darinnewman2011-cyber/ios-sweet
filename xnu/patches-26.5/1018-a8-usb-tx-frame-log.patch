@@ -1,0 +1,20 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -910,6 +910,17 @@
+ 		}
+ 		mbuf_copydata(m, 0, len, (void *)(ud.dma + UD_TX));
+ 		mbuf_freem(m);
++		/* xnu 1018: the first frames out (are ARP replies sent, and to which address?) */
++		{
++			static unsigned tx_said;
++			const uint8_t *f = (const uint8_t *)(ud.dma + UD_TX);
++			if (tx_said++ < 24) {
++				printf("SWEET USB: tx #%u len %zu dst %02x:%02x:%02x:%02x:%02x:%02x src %02x:%02x:%02x:%02x:%02x:%02x type %02x%02x%s\n",
++				    tx_said, len, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13],
++				    (f[12] == 0x08 && f[13] == 0x06) ? (f[21] == 1 ? " ARP request" : " ARP reply") :
++				    (f[12] == 0x08 && f[13] == 0x00) ? (f[23] == 1 ? " ICMP" : f[23] == 6 ? " TCP" : f[23] == 17 ? " UDP" : " IPv4") : "");
++			}
++		}
+ 		/* A frame of a multiple of 512 bytes would need a zero-length
+ 		 * packet to end it; one pad byte does the same (IP ignores it). */
+ 		if ((len % 512) == 0) {

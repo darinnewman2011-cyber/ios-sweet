@@ -1,0 +1,26 @@
+From 783feefb3c41a2d41cf1155eb3874ef8333d71d4 Mon Sep 17 00:00:00 2001
+From: Darin <darin@Darins-MacBook-Pro.local>
+Date: Wed, 25 Nov 2026 06:40:04 -0600
+Subject: [PATCH] 0929 sweet_sample build fix
+
+---
+ bsd/dev/sweet_sample.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index 058752c..be132a1 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -24,7 +24,8 @@
+ #include <sys/uio.h>
+ #include <sys/kauth.h>
+ #include <kern/kalloc.h>
+-#include <arm/machine_routines.h>
++#include <sys/mount.h>
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ 
+ extern task_t proc_task(proc_t);
+ extern int hz;
+-- 
+2.50.1 (Apple Git-155)
+

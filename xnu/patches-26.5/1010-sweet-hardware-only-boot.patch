@@ -1,0 +1,26 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8142,6 +8142,23 @@
+ 	exec_log_handle = os_log_create("com.apple.xnu.bsd", "exec");
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++#if defined(SWEET)
++	/*
++	 * xnu 1010 (boot-arg sweethwonly=1): a hardware-only boot. Every driver has started by now (USB, audio, the
++	 * thermal brake, ...); iOS's launchd is never started, so a new-hardware test takes a minute or two, not 20
++	 * (Darin, 2026-11-28). The kernel stays up logging until sweetreboot=N sends it back to TWRP.
++	 */
++	{
++		unsigned hwonly = 0;
++		if (PE_parse_boot_argn("sweethwonly", &hwonly, sizeof(hwonly)) && hwonly) {
++			extern void IOSleep(unsigned int milliseconds);
++			printf("SWEET HWONLY: hardware-only boot: launchd is not started; waiting for sweetreboot\n");
++			for (;;) {
++				IOSleep(60000);
++			}
++		}
++	}
++#endif
+ 	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
+ 	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
+ #if defined(SWEET)

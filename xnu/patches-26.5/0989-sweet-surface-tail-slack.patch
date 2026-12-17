@@ -1,0 +1,26 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -842,14 +842,20 @@
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
++			/*
++			 * xnu26 0989: 16 KB of zeroed slack after every fresh surface, inside the same mapping. CoreGraphics
++			 * (CGImageTextureData) reads up to a page past the end of image data; with nothing after the mapping that
++			 * was a protection fault on the neighbouring guard/ImageIO page (SpringBoard SIGBUS, r26-tour15: region
++			 * before = the surface, at = prot 0 tag 70) -- each one restarted SpringBoard.
++			 */
+ 			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+-			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize + 16384, page_size);
+ 		}
+ 		if (mem == NULL) {
+ 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 			ret = kIOReturnNoMemory;
+ 		} else {
+-			bzero(mem->getBytesNoCopy(), s->allocSize);
++			bzero(mem->getBytesNoCopy(), s->allocSize + 16384);
+ 			if (copy_from != NULL) {
+ 				IOByteCount got = copy_from->readBytes(0, mem->getBytesNoCopy(), (copy_length < (uint64_t)s->allocSize ? copy_length : (uint64_t)s->allocSize));
+ 				if (sweet_surface_creates_logged < 64) {

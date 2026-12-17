@@ -1,0 +1,36 @@
+From 3300fe2430f2a4fc9c78208da47d1004ad802d63 Mon Sep 17 00:00:00 2001
+From: Darin <darin@Darins-MacBook-Pro.local>
+Date: Wed, 25 Nov 2026 03:11:21 -0600
+Subject: [PATCH] 0919 emulator: atomic-safe write fault-in
+
+---
+ osfmk/arm64/sleh.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index c01233a..ee1d45e 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1262,8 +1262,17 @@ se_touch(uint64_t a, unsigned bytes, bool write)
+ 	if (copyin((user_addr_t)a, tmp, bytes)) {
+ 		return EFAULT;
+ 	}
+-	if (write && copyout(tmp, (user_addr_t)a, bytes)) {
+-		return EFAULT;
++	if (write) {
++		/*
++		 * Resolve copy-on-write / dirty tracking WITHOUT storing: a copyout of the value read above is not
++		 * atomic and erased other threads' concurrent lock/unlock stores (os_unfair_lock "recursive lock" /
++		 * "unlock not owned" crashes in iOS 26 launchd on 6 CPUs).
++		 */
++		vm_map_offset_t va = vm_map_trunc_page((vm_map_offset_t)a, PAGE_MASK);
++		if (vm_fault(current_map(), va, VM_PROT_READ | VM_PROT_WRITE, FALSE, VM_KERN_MEMORY_NONE,
++		    THREAD_UNINT, NULL, 0) != KERN_SUCCESS) {
++			return EFAULT;
++		}
+ 	}
+ 	return 0;
+ }
+-- 
+2.50.1 (Apple Git-155)
+

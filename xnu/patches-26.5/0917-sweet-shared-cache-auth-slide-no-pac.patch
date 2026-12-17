@@ -1,0 +1,37 @@
+From 84272db7596cd362c4eb9cec0c211d3dfe5f6de9 Mon Sep 17 00:00:00 2001
+From: Darin <darin@Darins-MacBook-Pro.local>
+Date: Wed, 25 Nov 2026 02:10:42 -0600
+Subject: [PATCH] 0917 shared cache slide v3/v5: store auth pointers without
+ PAC
+
+---
+ osfmk/vm/vm_shared_region.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 225c087..8904dc1 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -3345,6 +3345,9 @@ vm_shared_region_slide_page_v3(
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#else /* !__has_feature(ptrauth_calls) */
++			/* SWEET (no PAC): store the plain rebased pointer; translated AUT/PAC are no-ops. */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
+@@ -3564,6 +3567,9 @@ vm_shared_region_slide_page_v5(
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#else /* !__has_feature(ptrauth_calls) */
++			/* SWEET (no PAC): store the plain rebased pointer; translated AUT/PAC are no-ops. */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// the value already has the correct low bits, so just add in the high8 if it exists
+-- 
+2.50.1 (Apple Git-155)
+

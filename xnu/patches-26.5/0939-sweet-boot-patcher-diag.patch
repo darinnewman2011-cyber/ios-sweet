@@ -1,0 +1,40 @@
+From 75d143aad4925aa23e8e00846413e2cc7d5fb1f9 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 09:41:43 -0600
+Subject: [PATCH] 0939 boot patcher: log early exits
+
+---
+ bsd/kern/sweet_patch.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/kern/sweet_patch.c b/bsd/kern/sweet_patch.c
+index ae1fbe0..577c42e 100644
+--- a/bsd/kern/sweet_patch.c
++++ b/bsd/kern/sweet_patch.c
+@@ -65,10 +65,21 @@ sweet_apply_root_patches(void)
+ 	unsigned int size = 0;
+ 
+ 	PE_parse_boot_argn("sweetpatch", &on, sizeof(on));
+-	if (!on || SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+-	    SecureDTGetProperty(chosen, "sweet-patches", &blob, &size) != kSuccess || size < 12) {
++	if (!on) {
++		sweet_logf("SWEET PATCH: off (sweetpatch=0)\n");
+ 		return;
+ 	}
++	int r1 = SecureDTLookupEntry(NULL, "/chosen", &chosen);
++	if (r1 != kSuccess) {
++		sweet_logf("SWEET PATCH: no /chosen (%d)\n", r1);
++		return;
++	}
++	int r2 = SecureDTGetProperty(chosen, "sweet-patches", &blob, &size);
++	if (r2 != kSuccess || size < 12) {
++		sweet_logf("SWEET PATCH: no sweet-patches property (%d, size %u)\n", r2, size);
++		return;
++	}
++	sweet_logf("SWEET PATCH: blob %u bytes\n", size);
+ 	const uint8_t *p = blob, *end = p + size;
+ 	if (memcmp(p, "SWPATCH1", 8) != 0) {
+ 		sweet_logf("SWEET PATCH: bad blob magic\n");
+-- 
+2.50.1 (Apple Git-155)
+

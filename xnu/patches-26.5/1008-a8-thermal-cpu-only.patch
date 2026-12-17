@@ -1,0 +1,37 @@
+--- a/bsd/dev/sweet_a8acpm.c
++++ b/bsd/dev/sweet_a8acpm.c
+@@ -482,12 +482,10 @@
+ {
+ 	static const uint32_t big[3] = { 2184000, 1586000, 1352000 };
+ 	static const uint32_t lit[3] = { 1690000, 1690000, 1352000 };
+-	uint32_t g3d[3] = { therm_g3d_normal, 545000, 343000 };
++	/* xnu 1008: CPUs only. The GPU's clock is not changed under a running GPU (test 22b: four G3D changes in
++	 * 12 s while backboardd compiled and drew); slower CPUs are what cool this chip. */
+ 	(void)dvfs(2, big[level], FREQ_REQ, NULL);
+ 	(void)dvfs(3, lit[level], FREQ_REQ, NULL);
+-	if (g3d[level] != 0) {
+-		(void)dvfs(4, g3d[level], FREQ_REQ, NULL);
+-	}
+ }
+ 
+ static void
+@@ -514,9 +512,18 @@
+ 			} else if (want == 2 && t < (int)therm_hot2 - 5) {
+ 				want = 1;
+ 			}
++			/* xnu 1008: up at once, down only after 10 s (5 readings) below: test 22b flapped 0-1-0-1 in 12 s */
++			static unsigned calm;
++			if (want < therm_level) {
++				if (++calm < 5) {
++					want = therm_level;
++				}
++			} else {
++				calm = 0;
++			}
+ 			if (want != therm_level) {
+ 				printf("SWEET THERM: CPU %d C, GPU %d C: level %u -> %u (%s)\n", tc, tg, therm_level, want,
+-				    want == 0 ? "full speed" : want == 1 ? "A73 1586 MHz, GPU 545 MHz" : "CPUs 1352 MHz, GPU 343 MHz");
++				    want == 0 ? "full speed" : want == 1 ? "A73 1586 MHz" : "A73 and A53 1352 MHz");
+ 				therm_level = want;
+ 				therm_apply(want);
+ 			}

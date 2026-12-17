@@ -1,0 +1,28 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -803,6 +803,25 @@
+ 
+ 	switch (selector) {
+ 	case kSweetSurfaceLimits: {
++		/* xnu 0971: iOS 26's IOSurface.framework (_ioSurfaceConnectInternal) asks for 0x28 bytes and keeps the
++		 * connection only if the u16 at 0x22 is 1; otherwise it closes it and EVERY IOSurfaceCreate in that process
++		 * fails in userland (r26-m6 unified log: "CAIOSurfaceCreate: failed to allocate IOSurface (size: 1125 x
++		 * 2436, format: &w4a)", so CA never had a framebuffer and drew nothing, not even the Apple logo). Layout:
++		 * 0x0 address alignment mask, 0x4 bytes-per-row alignment mask, 0x8 max bytes per row (u64),
++		 * 0x10 max width (u64), 0x18 max height (u64), 0x20 feature flags (u8, 0), 0x22 version (u16, 1).
++		 * iOS 16 keeps the 0x18-byte form (version byte at 0x16). */
++		if (args->structureOutputSize >= 0x28) {
++			uint8_t limits[0x28] = { 0 };
++			uint64_t maxbpr = (uint64_t)SWEET_SURFACE_MAX_DIM * 16, maxdim = SWEET_SURFACE_MAX_DIM;
++			put32(limits, 0x0, SWEET_SURFACE_ROW_ALIGN - 1);
++			put32(limits, 0x4, SWEET_SURFACE_ROW_ALIGN - 1);
++			memcpy(limits + 0x8, &maxbpr, 8);
++			memcpy(limits + 0x10, &maxdim, 8);
++			memcpy(limits + 0x18, &maxdim, 8);
++			limits[0x22] = 1;
++			sweet_surf_log_once("sel", selector);
++			return sweet_struct_out(args, limits, sizeof(limits));
++		}
+ 		uint8_t limits[0x18] = { 0 };
+ 		put32(limits, 0x0, SWEET_SURFACE_ROW_ALIGN - 1);
+ 		put32(limits, 0x4, SWEET_SURFACE_ROW_ALIGN - 1);

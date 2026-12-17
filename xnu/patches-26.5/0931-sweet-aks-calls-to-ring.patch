@@ -1,0 +1,33 @@
+From 785ca4b67660421fb1a5f78ec2cd6310d65dd70a Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 07:19:14 -0600
+Subject: [PATCH] 0931 AKS call log to ring
+
+---
+ iokit/Kernel/arm/SweetKeyStore.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index d11fe26..5e11f81 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -17,6 +17,7 @@
+ #include <pexpert/arm64/board_config.h>
+ 
+ #if defined(SWEET)
++extern "C" void sweet_logf(const char *fmt, ...);
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeys.h>
+@@ -234,7 +235,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 
+ 	char name[32];
+ 	proc_selfname(name, sizeof(name));
+-	IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
++	sweet_logf("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
+ 	    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
+ 	return ret;
+ }
+-- 
+2.50.1 (Apple Git-155)
+

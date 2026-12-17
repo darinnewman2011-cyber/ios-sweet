@@ -1,0 +1,329 @@
+A8 USB device mode + live kernel log over USB (iOS 16 xnu 0145/0147/0150/0157, merged for iOS 26; status-line-only hunks left out). Off unless boot-arg sweetusb=2.
+diff -ruN a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c	2026-11-25 18:01:46
++++ b/bsd/dev/sweet_ufs.c	2026-11-25 18:02:11
+@@ -60,6 +60,11 @@
+ extern void sweet_a8_input_init(void);
+ extern void sweet_a8_gpu_init(void);
+ extern void sweet_mali_status(void);            /* sweet_a8gpu.c: one GPU line for wst_thread() */
++#if defined(SWEET_JACKPOTLTE)
++extern uint64_t max_mem;                        /* xnu 0157: for the SWEET PERF line */
++extern uint64_t sweet_lowram_size;
++extern unsigned int vm_page_free_count;
++#endif
+ extern void sweet_usb_probe(void);
+ #if defined(SWEET_JACKPOTLTE)
+ extern void sweet_lowram_release(void);
+@@ -2346,6 +2351,7 @@
+ 	sweet_a8_input_init();          /* GPIO keys and sec_ts touch (sweet_a8input.c) */
+ 	sweet_a8_gpu_init();            /* Mali-G71 probe, boot-arg sweetgpu (sweet_a8gpu.c) */
+ 	sweet_lowram_release();         /* xnu 0152: the low DRAM bank to the VM, boot-arg a8lowram=1 (arm_vm_init.c) */
++	sweet_usb_probe();              /* xnu 0145/0957: USB device mode + live log, boot-arg sweetusb=2 (sweet_usb.c) */
+ #endif
+ 	return 0;
+ }
+diff -ruN a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c	2026-11-25 18:01:46
++++ b/bsd/dev/sweet_usb.c	2026-11-25 18:01:46
+@@ -76,6 +76,210 @@
+ 	return v;
+ }
+ 
++#if defined(SWEET_JACKPOTLTE)
++/*
++ * xnu 0145: Galaxy A8 (2018, Exynos7885) USB device mode. The DWC3 core at
++ * 0x13600000 (DT dr_mode otg, maximum-speed high-speed) sits behind
++ * Samsung's USBCON wrapper with its USB 2.0 PHY at 0x135d0000 (DT
++ * phy_version 0x300). Facts from Samsung's phy-exynos-usbdrd.c,
++ * phy-exynos-usb3p1.c / -reg.h and cmucal-sfr.c (exynos7885 kernel, read
++ * only): pmu_mask 0 (no PMU isolation to lift), is_not_vbus_pad (VBUS valid
++ * is forced in the PHY), common_block_disable. The USB clocks in CMU_FSYS
++ * (0x13400000) are hardware auto-gated; their gates are forced on here
++ * (bit 20 MANUAL, bit 21 CG_VAL) before any USB register is touched, so a
++ * gated block can't hang the bus. After the PHY sequence and the DWC3 role
++ * setup, sweet's gadget code (CDC-ECM ue0 192.168.7.2, live log to UDP
++ * 192.168.7.1:5140) runs unchanged. Boot-arg sweetusb: 0 (default on the
++ * A8) off, 1 report the clocks only, 2 start USB.
++ */
++#define A8_FSYS_PA              0x13400000
++#define A8_FSYS_SIZE            0x4000
++#define A8_GATE_MANUAL          (1u << 20)
++#define A8_GATE_CG_VAL          (1u << 21)
++#define A8_USBCON_PA            0x135d0000
++#define A8_USBCON_SIZE          0x200
++#define A8_DWC3_PA              0x13600000
++#define A8_DWC3_SIZE            0x10000
++#define UCON_LINK_CTRL          0x04
++#define   LINKCTRL_DIS_QACT_ALL (0xfu << 9)     /* LINKGATE 12, ID0 11, VBUS_VALID 10, BVALID 9 */
++#define   LINKCTRL_FORCE_QACT   (1u << 8)
++#define   LINKCTRL_FILTER_BYPASS (0xfu << 4)
++#define UCON_LINK_PORT          0x08
++#define   LINKPORT_SEL_OCD_U3U2 (3u << 2)
++#define UCON_CLKRST             0x20
++#define   CLKRST_PHY_SW_RST     (1u << 3)
++#define   CLKRST_PHY_RST_SEL    (1u << 2)
++#define   CLKRST_PORT_RST       (1u << 1)
++#define   CLKRST_LINK_SW_RST    (1u << 0)
++#define UCON_UTMI               0x50
++#define   UTMI_FORCE_VBUSVALID  (1u << 5)
++#define   UTMI_FORCE_BVALID     (1u << 4)
++#define   UTMI_PULLDOWNS        (3u << 2)       /* DP 3, DM 2 */
++#define   UTMI_FORCE_SUSP_SLEEP (3u << 0)
++#define UCON_HSP                0x54
++#define   HSP_VBUSVLDEXTSEL     (1u << 13)
++#define   HSP_VBUSVLDEXT        (1u << 12)
++#define   HSP_EN_UTMISUSPEND    (1u << 9)
++#define   HSP_COMMONONN         (1u << 8)
++#define UCON_HSP_TEST           0x5c
++#define   HSP_TEST_SIDDQ        (1u << 24)
++
++static const struct {
++	uint32_t off;
++	const char *name;
++} a8_usb_gate[] = {
++	{ 0x200c, "usb20phy_clkcore" },
++	{ 0x2068, "aclk_20phyctrl" },
++	{ 0x206c, "aclk_30phyctrl_0" },
++	{ 0x2070, "aclk_30phyctrl_1" },
++	{ 0x2074, "bus_clk_early" },
++	{ 0x2078, "ref_clk" },
++};
++
++static inline void
++a8_usb_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++a8_usb_show(vm_offset_t ucon, const char *when)
++{
++	printf("SWEET USB: USBCON %s: LINK_CTRL 0x%08x LINK_PORT 0x%08x CLKRST 0x%08x UTMI 0x%08x HSP 0x%08x HSP_TEST 0x%08x\n",
++	    when, usb_rd(ucon, UCON_LINK_CTRL), usb_rd(ucon, UCON_LINK_PORT), usb_rd(ucon, UCON_CLKRST),
++	    usb_rd(ucon, UCON_UTMI), usb_rd(ucon, UCON_HSP), usb_rd(ucon, UCON_HSP_TEST));
++}
++
++/*
++ * xnu 0147: the A8 keeps only the last 16 KiB of the console (ramoops), so the
++ * probe's early lines are gone by the time the log can be read. A thread prints
++ * the furthest step reached and the live controller state every 30 s.
++ */
++static void ud_sleep_ms(unsigned ms);
++static struct {
++	int step;
++	vm_offset_t ucon, dwc;
++	uint32_t id;
++} a8u;
++static const char *const a8u_step[] = {
++	"started", "gates on", "DWC3 ID ok", "PHY set up", "role set", "soft reset done",
++	"endpoint 0 set up", "running", "no DWC3 ID", "soft reset stuck", "endpoint 0 failed", "map failed",
++};
++
++static void
++a8_usb_status_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	for (;;) {
++		ud_sleep_ms(30000);
++		int st = a8u.step;
++		const char *name = (st >= 0 && st < (int)(sizeof(a8u_step) / sizeof(a8u_step[0]))) ? a8u_step[st] : "?";
++		if (a8u.dwc != 0 && st >= 2 && st != 8) {
++			uint32_t dsts = usb_rd(a8u.dwc, 0xc70c);
++			printf("SWEET USB: status: step %d (%s); DSTS 0x%08x (speed %u, link state %u, halted %u) DCTL 0x%08x "
++			    "GEVNTCOUNT 0x%x GCTL 0x%08x; UTMI 0x%08x HSP 0x%08x\n", st, name, dsts, dsts & 7, (dsts >> 18) & 0xf,
++			    (dsts >> 22) & 1, usb_rd(a8u.dwc, 0xc704), usb_rd(a8u.dwc, 0xc40c), usb_rd(a8u.dwc, 0xc110),
++			    usb_rd(a8u.ucon, UCON_UTMI), usb_rd(a8u.ucon, UCON_HSP));
++		} else {
++			printf("SWEET USB: status: step %d (%s), GSNPSID 0x%08x\n", st, name, a8u.id);
++		}
++	}
++}
++
++static void
++sweet_usb_a8_probe(void)
++{
++	int enabled = 0;
++	uint32_t r, id;
++
++	PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
++	if (!enabled) {
++		return;
++	}
++	{
++		thread_t st;
++		if (kernel_thread_start(a8_usb_status_thread, NULL, &st) == KERN_SUCCESS) {
++			thread_deallocate(st);
++		}
++	}
++	vm_offset_t fsys = ml_io_map(A8_FSYS_PA, A8_FSYS_SIZE);
++	if (fsys == 0) {
++		printf("SWEET USB: CMU_FSYS map failed\n");
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(a8_usb_gate) / sizeof(a8_usb_gate[0]); i++) {
++		r = usb_rd(fsys, a8_usb_gate[i].off);
++		if (enabled >= 2) {
++			a8_usb_wr(fsys, a8_usb_gate[i].off, r | A8_GATE_MANUAL | A8_GATE_CG_VAL);
++		}
++		printf("SWEET USB: gate %-16s 0x%08x -> 0x%08x\n", a8_usb_gate[i].name, r, usb_rd(fsys, a8_usb_gate[i].off));
++	}
++	printf("SWEET USB: QCH hsdrd 0x%08x usb20 0x%08x usb30_0 0x%08x usb30_1 0x%08x\n",
++	    usb_rd(fsys, 0x3034), usb_rd(fsys, 0x3038), usb_rd(fsys, 0x303c), usb_rd(fsys, 0x3040));
++	a8u.step = 1;
++	if (enabled < 2) {
++		printf("SWEET USB: sweetusb=1: clocks reported, USB left off\n");
++		return;
++	}
++	vm_offset_t ucon = ml_io_map(A8_USBCON_PA, A8_USBCON_SIZE);
++	vm_offset_t dwc = ml_io_map(A8_DWC3_PA, A8_DWC3_SIZE);
++	if (ucon == 0 || dwc == 0) {
++		printf("SWEET USB: USBCON/DWC3 map failed\n");
++		a8u.step = 11;
++		return;
++	}
++	a8u.ucon = ucon;
++	a8u.dwc = dwc;
++	a8_usb_show(ucon, "before");
++	id = usb_rd(dwc, 0xc120);
++	printf("SWEET USB: DWC3 GSNPSID 0x%08x GCTL 0x%08x GUSB2PHYCFG 0x%08x DCTL 0x%08x DSTS 0x%08x\n",
++	    id, usb_rd(dwc, 0xc110), usb_rd(dwc, 0xc200), usb_rd(dwc, 0xc704), usb_rd(dwc, 0xc70c));
++	a8u.id = id;
++	if ((id >> 16) != 0x5533) {
++		printf("SWEET USB: no DWC3 ID, USB not started\n");
++		a8u.step = 8;
++		return;
++	}
++	a8u.step = 2;
++
++	/* Samsung phy_exynos_usb_v3p1_enable(), version 3.0.0. Q-channel workaround first. */
++	r = (usb_rd(ucon, UCON_LINK_CTRL) | LINKCTRL_DIS_QACT_ALL) & ~LINKCTRL_FORCE_QACT;
++	delay(500);
++	a8_usb_wr(ucon, UCON_LINK_CTRL, r);
++	delay(500);
++	a8_usb_wr(ucon, UCON_LINK_CTRL, usb_rd(ucon, UCON_LINK_CTRL) | LINKCTRL_FORCE_QACT);
++	/* link reset */
++	r = usb_rd(ucon, UCON_CLKRST);
++	a8_usb_wr(ucon, UCON_CLKRST, r | CLKRST_LINK_SW_RST);
++	delay(10);
++	a8_usb_wr(ucon, UCON_CLKRST, r & ~CLKRST_LINK_SW_RST);
++	/* PHY reset high, PHY power on (SIDDQ off), UTMI out of suspend, HS PHY common block */
++	a8_usb_wr(ucon, UCON_CLKRST, usb_rd(ucon, UCON_CLKRST) | CLKRST_PHY_SW_RST | CLKRST_PHY_RST_SEL);
++	a8_usb_wr(ucon, UCON_HSP_TEST, usb_rd(ucon, UCON_HSP_TEST) & ~HSP_TEST_SIDDQ);
++	a8_usb_wr(ucon, UCON_UTMI, usb_rd(ucon, UCON_UTMI) & ~(UTMI_FORCE_SUSP_SLEEP | UTMI_PULLDOWNS));
++	a8_usb_wr(ucon, UCON_HSP, usb_rd(ucon, UCON_HSP) | HSP_EN_UTMISUSPEND | HSP_COMMONONN);
++	delay(100);
++	/* PHY reset low */
++	r = usb_rd(ucon, UCON_CLKRST);
++	a8_usb_wr(ucon, UCON_CLKRST, (r | CLKRST_PHY_RST_SEL) & ~(CLKRST_PHY_SW_RST | CLKRST_PORT_RST));
++	/* no VBUS pad: VBUS / B-session valid forced, VBUS filter bypassed; OCD from the hub port select */
++	a8_usb_wr(ucon, UCON_LINK_CTRL, usb_rd(ucon, UCON_LINK_CTRL) | LINKCTRL_FILTER_BYPASS);
++	a8_usb_wr(ucon, UCON_UTMI, usb_rd(ucon, UCON_UTMI) | UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID);
++	a8_usb_wr(ucon, UCON_HSP, usb_rd(ucon, UCON_HSP) | HSP_VBUSVLDEXTSEL | HSP_VBUSVLDEXT);
++	a8_usb_wr(ucon, UCON_LINK_PORT, usb_rd(ucon, UCON_LINK_PORT) | LINKPORT_SEL_OCD_U3U2);
++	a8_usb_show(ucon, "after");
++	a8u.step = 3;
++
++	/* DWC3 role (Linux dwc3_set_prtcap): device; the core must not suspend the USB 2.0 PHY. */
++	a8_usb_wr(dwc, 0xc200, usb_rd(dwc, 0xc200) & ~(1u << 6));
++	a8_usb_wr(dwc, 0xc110, (usb_rd(dwc, 0xc110) & ~(3u << 12)) | (2u << 12));
++	printf("SWEET USB: DWC3 GCTL 0x%08x GUSB2PHYCFG 0x%08x GHWPARAMS0 0x%08x GHWPARAMS3 0x%08x\n",
++	    usb_rd(dwc, 0xc110), usb_rd(dwc, 0xc200), usb_rd(dwc, 0xc140), usb_rd(dwc, 0xc14c));
++	a8u.step = 4;
++	sweet_usb_gadget_start(dwc);
++}
++#endif /* SWEET_JACKPOTLTE */
++
+ void
+ sweet_usb_probe(void)
+ {
+@@ -83,6 +287,12 @@
+ 	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
+ 	bool clocks_on = true;
+ 
++#if defined(SWEET_JACKPOTLTE)
++	if (enabled) {      /* only sweet_usb_a8_probe() below runs on the A8 */
++		sweet_usb_a8_probe();
++		return;
++	}
++#endif
+ 	/* sweetusb=0 off, 1 (default) report state only, 2 also start the USB device */
+ 	PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
+ 	if (!enabled) {
+@@ -272,6 +482,14 @@
+ static int
+ ud_epcmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
+ {
++#if defined(SWEET_JACKPOTLTE)
++	/*
++	 * xnu 0150: Linux dwc3_send_gadget_ep_cmd clears GUSB2PHYCFG.SUSPHY and ENBLSLPM before every endpoint
++	 * command: with the USB 2.0 PHY allowed to suspend, commands never complete (ios108u: SETEPCONFIG on ep0
++	 * timed out with CMDACT stuck after DEPSTARTCFG had passed).
++	 */
++	dwc_wr(0xc200, dwc_rd(0xc200) & ~((1u << 6) | (1u << 8)));
++#endif
+ 	dwc_wr(DEPCMDPAR0(ep), p0);
+ 	dwc_wr(DEPCMDPAR1(ep), p1);
+ 	dwc_wr(DEPCMDPAR2(ep), p2);
+@@ -878,8 +1096,26 @@
+ 	printf("SWEET USB: soft reset %s after %d ms, GCTL 0x%08x DCFG 0x%08x\n",
+ 	    (dwc_rd(DCTL) & DCTL_CSFTRST) ? "STUCK" : "done", i, dwc_rd(GCTL), dwc_rd(DCFG));
+ 	if (dwc_rd(DCTL) & DCTL_CSFTRST) {
++#if defined(SWEET_JACKPOTLTE)
++		a8u.step = 9;
++#endif
+ 		return;
+ 	}
++#if defined(SWEET_JACKPOTLTE)
++	a8u.step = 5;
++#endif
++#if defined(SWEET_JACKPOTLTE)
++	/* the soft reset may clear the port role: device again (GCTL.PRTCAPDIR = 2) */
++	dwc_wr(GCTL, (dwc_rd(GCTL) & ~(3u << 12)) | (2u << 12));
++	/* xnu 0150: and the USB 2.0 PHY must not be allowed to suspend (GUSB2PHYCFG SUSPHY 6, ENBLSLPM 8) */
++	dwc_wr(0xc200, dwc_rd(0xc200) & ~((1u << 6) | (1u << 8)));
++	/*
++	 * xnu 0157: this is the USB 3 core (GHWPARAMS3 SSPHY_IFC = PIPE3) and its SuperSpeed PHY is never started; with
++	 * GUSB3PIPECTL.SUSPHY (bit 17) clear the core waits for a PIPE clock that never comes and endpoint commands
++	 * stall (ios110g: SETEPCONFIG ep0 timed out, CMDACT stuck). Linux dwc3_phy_setup sets it.
++	 */
++	dwc_wr(0xc2c0, dwc_rd(0xc2c0) | (1u << 17));
++#endif
+ 
+ 	dwc_wr(GEVNTADRLO, (uint32_t)(ud.dma_pa + UD_EVT));
+ 	dwc_wr(GEVNTADRHI, (uint32_t)((ud.dma_pa + UD_EVT) >> 32));
+@@ -900,11 +1136,18 @@
+ 	    ud_epcmd(1, DEPCMD_SETEPCONFIG, (0u << 1) | (512u << 3), (1u << 8) | (1u << 10) | (1u << 25), 0) ||
+ 	    ud_epcmd(1, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) {
+ 		printf("SWEET USB: endpoint 0 setup failed\n");
++#if defined(SWEET_JACKPOTLTE)
++		a8u.step = 10;
++#endif
+ 		return;
+ 	}
+ 	dwc_wr(DALEPENA, 0x3);
+ 	ud_start_setup();
++#if defined(SWEET_JACKPOTLTE)
++	a8u.step = 6;
++#endif
+ 
++#if !defined(SWEET_JACKPOTLTE)    /* Qualcomm wrapper; the A8 forces VBUS valid in its PHY (sweet_usb_a8_probe) */
+ 	vm_offset_t qs = ml_io_map(QSCRATCH_PA, 0x100);
+ 	if (qs != 0) {
+ 		uint32_t hs = usb_rd(qs, QSCRATCH_HS_PHY_CTRL), ss = usb_rd(qs, QSCRATCH_SS_PHY_CTRL);
+@@ -916,12 +1159,16 @@
+ 		printf("SWEET USB: VBUS override on: HS_PHY_CTRL 0x%08x SS_PHY_CTRL 0x%08x\n",
+ 		    usb_rd(qs, QSCRATCH_HS_PHY_CTRL), usb_rd(qs, QSCRATCH_SS_PHY_CTRL));
+ 	}
++#endif
+ 
+ 	dwc_wr(DCTL, dwc_rd(DCTL) | DCTL_RUN_STOP);
+ 	for (i = 0; i < 500 && (dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
+ 		delay(1000);
+ 	}
+ 	printf("SWEET USB: running (DSTS 0x%08x after %d ms), DMA at 0x%llx\n", dwc_rd(DSTS), i, ud.dma_pa);
++#if defined(SWEET_JACKPOTLTE)
++	a8u.step = 7;
++#endif
+ 	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}

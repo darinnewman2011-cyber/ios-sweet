@@ -1,0 +1,36 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1221,13 +1221,21 @@
+ 	}
+ }
+ 
++extern void IODelay(unsigned int microseconds);
+ static void
+ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	uint32_t ticks = 0;
++	/*
++	 * xnu 1030: one frame each way per poll and a >= 1 ms sleep between polls held USB Ethernet to well under 1 MB/s
++	 * (ssh copies of the unified log stalled, 2026-11-29). After any event keep polling every 20 us for ~4 ms
++	 * before sleeping again: a busy link runs back to back, an idle one costs what it did.
++	 */
++	uint32_t hot = 0;
+ 	for (;;) {
+ 		uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
+ 		if (count) {
++			hot = 200;
+ 			ud_sync(UD_EVT, UD_EVT_SIZE);
+ 			for (uint32_t done = 0; done < count; done += 4) {
+ 				uint32_t ev = *(volatile uint32_t *)(ud.dma + UD_EVT + ud.evt_pos);
+@@ -1239,6 +1247,11 @@
+ 			}
+ 			dwc_wr(GEVNTCOUNT, count);
+ 		}
++		if (hot) {
++			hot--;
++			IODelay(20);
++			continue;
++		}
+ 		if ((++ticks % 30000) == 0) {
+ 			printf("SWEET USB: ue0 rx %llu tx %llu frames\n", ud.rx_frames, ud.tx_frames);
+ 		}

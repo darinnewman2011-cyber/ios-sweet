@@ -1,0 +1,61 @@
+From 6f4dc3e1af98b48dac82f0df7900599c70a13552 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 13:42:50 -0600
+Subject: [PATCH] 0949 all kernel log text scrolls on screen (sweetscreenlog)
+
+---
+ bsd/dev/sweet_ufs.c            | 24 ++++++++++++++++++++++++
+ osfmk/console/serial_console.c |  2 ++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 3ee0ee3..87a0b1f 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -2384,6 +2384,30 @@ sweet_log_append(const char *c, int size)
+ 	for (int i = 0; i < size; i++) {
+ 		sweet_log_ring[(at + (uint64_t)i) % SWEET_LOG_SIZE] = c[i];
+ 	}
++	/*
++	 * xnu 0949: everything logged also scrolls on the panel through the early text drawer, which keeps working
++	 * after the normal console turns itself off. Boot-arg sweetscreenlog=0 turns it off. A core that finds another
++	 * one drawing skips the screen (the text is still in the log), so a panic or interrupt never waits here.
++	 */
++	{
++		extern void sweet_early_putc(char c);
++		static int screen = -1;
++		static uint32_t drawing;
++		if (screen < 0) {
++			int v = 1;
++			if (PE_parse_boot_argn("sweetscreenlog", &v, sizeof(v))) {
++				screen = v != 0;
++			} else {
++				screen = 1;
++			}
++		}
++		if (screen && os_atomic_cmpxchg(&drawing, 0, 1, acquire)) {
++			for (int i = 0; i < size; i++) {
++				sweet_early_putc(c[i]);
++			}
++			os_atomic_store(&drawing, 0, release);
++		}
++	}
+ }
+ 
+ /*
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 05fc284..efe2087 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -583,6 +583,8 @@ console_write(char *str, int size)
+ {
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	if (disableConsoleOutput && !sweet_console_forced()) {
++		/* xnu 0949: keep every printf in the log ring (and on screen) even with the console off */
++		sweet_log_append(str, size);
+ 		return;
+ 	}
+ #else
+-- 
+2.50.1 (Apple Git-155)
+

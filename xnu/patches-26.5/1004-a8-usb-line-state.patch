@@ -1,0 +1,32 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -189,6 +189,29 @@
+ static void
+ a8_usb_status_thread(__unused void *arg, __unused wait_result_t wr)
+ {
++	/* xnu 1004: the USB 2.0 line state (HSP_TEST bits 21:20: 0 SE0, 1 J, 2 K) every 5 s for the first minute, and
++	 * one soft disconnect/reconnect (DCTL RUN_STOP 1 -> 0 -> 1) at 10 s, to see whether the D+ pull-up ever shows */
++	for (int t = 0; t < 12; t++) {
++		ud_sleep_ms(5000);
++		if (a8u.dwc == 0 || a8u.ucon == 0 || a8u.step < 2) {
++			continue;
++		}
++		uint32_t ht = usb_rd(a8u.ucon, 0x5c), dsts = usb_rd(a8u.dwc, 0xc70c);
++		printf("SWEET USB: line %u (HSP_TEST 0x%08x) DSTS 0x%08x link %u DCTL 0x%08x GUSB2PHYCFG 0x%08x CTRL_VER 0x%08x "
++		    "CLKRST 0x%08x PWR 0x%08x LINK_PORT 0x%08x GEVNTCOUNT 0x%x\n", (ht >> 20) & 3, ht, dsts, (dsts >> 18) & 0xf,
++		    usb_rd(a8u.dwc, 0xc704), usb_rd(a8u.dwc, 0xc200), usb_rd(a8u.ucon, 0x00), usb_rd(a8u.ucon, 0x20),
++		    usb_rd(a8u.ucon, 0x24), usb_rd(a8u.ucon, 0x08), usb_rd(a8u.dwc, 0xc40c));
++		if (t == 1 && a8u.step == 7) {
++			uint32_t dctl = usb_rd(a8u.dwc, 0xc704);
++			*(volatile uint32_t *)(a8u.dwc + 0xc704) = dctl & ~(1u << 31);
++			ud_sleep_ms(200);
++			uint32_t off = usb_rd(a8u.ucon, 0x5c);
++			*(volatile uint32_t *)(a8u.dwc + 0xc704) = dctl | (1u << 31);
++			ud_sleep_ms(200);
++			printf("SWEET USB: soft reconnect: line %u while stopped, %u after RUN_STOP again (DSTS 0x%08x)\n",
++			    (off >> 20) & 3, (usb_rd(a8u.ucon, 0x5c) >> 20) & 3, usb_rd(a8u.dwc, 0xc70c));
++		}
++	}
+ 	for (;;) {
+ 		ud_sleep_ms(30000);
+ 		int st = a8u.step;

@@ -1,0 +1,47 @@
+From 941ab845be07127056d9092d03738cc6518cef6c Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 08:17:04 -0600
+Subject: [PATCH] 0936 persona syscall logger
+
+---
+ bsd/kern/sys_persona.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/bsd/kern/sys_persona.c b/bsd/kern/sys_persona.c
+index 8807526..9121810 100644
+--- a/bsd/kern/sys_persona.c
++++ b/bsd/kern/sys_persona.c
+@@ -505,5 +505,30 @@ persona(__unused proc_t p, struct persona_args *pargs, __unused int32_t *retval)
+ 		break;
+ 	}
+ 
++#if defined(SWEET)
++	{
++		/* xnu 0936: who allocates / looks up which persona (usermanagerd's personas are missing on iOS 26) */
++		extern void sweet_logf(const char *fmt, ...);
++		static int sweet_persona_n;
++		if (sweet_persona_n++ < 120) {
++			uid_t id = (uid_t)-1;
++			uint32_t kinfo_id = (uint32_t)-1, kinfo_type = 0;
++			if (idp != USER_ADDR_NULL) {
++				(void)copyin(idp, &id, sizeof(id));
++			}
++			if (infop != USER_ADDR_NULL) {
++				uint32_t w[3] = { 0, 0, 0 };
++				if (copyin(infop, w, sizeof(w)) == 0) {
++					kinfo_id = w[1];
++					kinfo_type = w[2];
++				}
++			}
++			char name[32];
++			proc_selfname(name, sizeof(name));
++			sweet_logf("SWEET PERSONA: %s[%d] op %u id %d info.id %d info.type %u -> %d\n", name, proc_selfpid(), op,
++			    (int)id, (int)kinfo_id, kinfo_type, error);
++		}
++	}
++#endif
+ 	return error;
+ }
+-- 
+2.50.1 (Apple Git-155)
+

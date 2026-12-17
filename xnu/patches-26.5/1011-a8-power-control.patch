@@ -1,0 +1,64 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -2703,6 +2703,61 @@
+ }
+ 
+ /*
++ * xnu 1011: power control for apps (Darin, 2026-11-28: the Beryllium app's Restart / Recovery / Power Off).
++ * sysctl kern.sweet_power (any user may write; the phone is Darin's): 1 = restart into TWRP, 2 = restart (normal
++ * boot: Samsung's INFORM3 reset reason UNKNOWN), 3 = power off (INFORM2 SEC_POWER_OFF, PMU PS_HOLD_CONTROL 0x330C
++ * bit 8 low, as sec_reboot.c sec_power_off; with a charger or USB cable in, S-Boot may come back to its charging
++ * screen instead). The file systems are synced first and the console tail saved for TWRP.
++ */
++#include <sys/sysctl.h>
++extern int sync_internal(void);
++extern void IOSleep(unsigned int milliseconds);
++#define A8_PMU_PS_HOLD          0x330C
++#define A8_SEC_RESET_NORMAL     0x12345670u
++static void __dead2
++sweet_a8_power(int what)
++{
++	(void)sync_internal();
++	IOSleep(500);
++	sweet_a8_snapshot();
++	if (a8_pmu) {
++		if (what == 3) {
++			a8_pmu[A8_PMU_INFORM2 / 4] = 0;                  /* SEC_POWER_OFF */
++			__asm__ volatile ("dsb sy" ::: "memory");
++			a8_pmu[A8_PMU_PS_HOLD / 4] &= ~(1u << 8);
++		} else {
++			a8_pmu[A8_PMU_INFORM2 / 4] = A8_SEC_POWER_RESET;
++			a8_pmu[A8_PMU_INFORM3 / 4] = what == 1 ? A8_SEC_RESET_RECOVERY : A8_SEC_RESET_NORMAL;
++			__asm__ volatile ("dsb sy" ::: "memory");
++			a8_pmu[A8_PMU_SWRESET / 4] = 1;
++		}
++	}
++	for (;;) {
++		__builtin_arm_wfe();
++	}
++}
++
++static int
++sysctl_sweet_power SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int what = 0;
++	int error = sysctl_handle_int(oidp, &what, 0, req);
++	if (error || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	if (what < 1 || what > 3) {
++		return EINVAL;
++	}
++	printf("SWEET POWER: %s[%d] asks for %s\n", proc_best_name(current_proc()), proc_pid(current_proc()),
++	    what == 1 ? "a restart into TWRP" : what == 2 ? "a restart" : "power off");
++	sweet_a8_channel_init();
++	sweet_a8_power(what);
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0,
++    sysctl_sweet_power, "I", "1 restart into TWRP, 2 restart, 3 power off");
++
++/*
+  * panic_spin_forever(): leave the panic on screen for a while (boot-arg
+  * sweetpanicsecs, default 10), then save the log and come back in TWRP.
+  * Interrupts are off here, so the wait polls the counter.

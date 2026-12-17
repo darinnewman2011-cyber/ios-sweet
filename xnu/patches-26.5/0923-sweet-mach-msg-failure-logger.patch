@@ -1,0 +1,41 @@
+From 58ce30a15a7e856eb988f6c0c7f4c30d3125f600 Mon Sep 17 00:00:00 2001
+From: Darin <darin@Darins-MacBook-Pro.local>
+Date: Wed, 25 Nov 2026 04:35:41 -0600
+Subject: [PATCH] 0923 mach_msg2 failure logger
+
+---
+ osfmk/ipc/mach_msg.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index afaaf38..4470e24 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -1049,6 +1049,24 @@ send_fail:
+ end:
+ 	/* unblock call is idempotent */
+ 	ipc_port_thread_group_unblocked();
++#if defined(SWEET)
++	if (mr != MACH_MSG_SUCCESS && mr != MACH_RCV_TIMED_OUT && mr != MACH_RCV_INTERRUPTED &&
++	    mr != MACH_SEND_TIMED_OUT && mr != MACH_SEND_INTERRUPTED && mr != MACH_RCV_TOO_LARGE) {
++		extern void sweet_logf(const char *fmt, ...);
++		extern void proc_selfname(char *buf, int size);
++		extern int proc_selfpid(void);
++		static int sweet_msg_n;
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		if (sweet_msg_n < 120 && (strncmp(name, "containermanager", 16) == 0 || strncmp(name, "backboardd", 10) == 0 ||
++		    strncmp(name, "SpringBoard", 11) == 0 || strncmp(name, "lsd", 4) == 0)) {
++			sweet_msg_n++;
++			sweet_logf("SWEET MSG: %s[%d] mr 0x%x opt 0x%llx id %d bits 0x%x size %u dsc %u\n", name, proc_selfpid(), mr,
++			    (unsigned long long)option64, (int)(mv_id >> 32), (unsigned)(mach_msg_bits_t)mb_ss,
++			    (unsigned)(mb_ss >> 32), (unsigned)(mach_msg_size_t)dc_rn);
++		}
++	}
++#endif
+ 	return mr;
+ }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

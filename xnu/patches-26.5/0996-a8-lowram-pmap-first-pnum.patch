@@ -1,0 +1,20 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1992,6 +1992,16 @@
+ 				total += sweet_lowram_ranges[i].len;
+ 			}
+ 			sweet_lowram_size = total;
++			/*
++			 * xnu 0996: xnu-12377 keeps pages outside vm_pages[] in a radix tree keyed by pnum - pmap_first_pnum
++			 * (the range [pmap_first_pnum, vm_pages_first_pnum)), and sizes the free-page color mask from
++			 * pmap_first_pnum to real_avail_end. pmap_first_pnum came from /chosen dram-base, the UPPER bank,
++			 * so the low bank's pages wrapped below it: r26-0959 panicked in vm_pages_radix_insert
++			 * (vm_resident.c "*slot == 0"), and freeing them would have indexed before the mask. The bottom of
++			 * physical memory is now the low bank, before pmap_bootstrap and the VM size anything from it.
++			 */
++			pmap_first_pnum = (ppnum_t)atop(SWEET_LOWRAM_BASE);
++			printf("SWEET RAM: a8lowram: %llu MiB below dram-base; pmap_first_pnum 0x%x\n", total >> 20, pmap_first_pnum);
+ 		}
+ 	}
+ #endif

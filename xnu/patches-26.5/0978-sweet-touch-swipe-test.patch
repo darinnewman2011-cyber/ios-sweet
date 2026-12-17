@@ -1,0 +1,67 @@
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -367,6 +367,7 @@
+ public:
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void touch(int finger, bool down, int x, int y);
++	static void touchTestFired(OSObject *owner, IOTimerEventSource *sender);
+ protected:
+ 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Digitizer; }
+ 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Dig_TouchScreen; }
+@@ -379,6 +380,8 @@
+ 	bool fEdge[SWEET_TOUCH_FINGERS];
+ 	IOFixed fX[SWEET_TOUCH_FINGERS];
+ 	IOFixed fY[SWEET_TOUCH_FINGERS];
++	IOTimerEventSource *fTouchTest;         /* xnu26 0978: sweettouchtest=N */
++	uint32_t fTouchTestSecs, fTouchTestStep, fTouchTestCount;
+ };
+ OSDefineMetaClassAndStructors(SweetHIDTouch, IOHIDEventService);
+ 
+@@ -466,11 +469,45 @@
+ 	setProperty("SurfaceHeight", (unsigned long long)(151 << 16), 32);
+ 	gSweetTouch = this;
+ 	registerService();
+-	IOLog("SWEET HID: touch registered\n");
++	/*
++	 * xnu26 0978: boot-arg sweettouchtest=N -- N seconds after start, then every 20 s (30 times), one swipe up from
++	 * the bottom middle of the panel (the unlock / go-home gesture), so touch can be checked with nobody at the phone.
++	 */
++	if (PE_parse_boot_argn("sweettouchtest", &fTouchTestSecs, sizeof(fTouchTestSecs)) && fTouchTestSecs) {
++		fTouchTest = IOTimerEventSource::timerEventSource(this, &SweetHIDTouch::touchTestFired);
++		if (fTouchTest && _hidWorkLoop->addEventSource(fTouchTest) == kIOReturnSuccess) {
++			fTouchTest->setTimeoutMS(fTouchTestSecs * 1000);
++		}
++	}
++	IOLog("SWEET HID: touch registered (swipe test after %u s)\n", fTouchTestSecs);
+ 	return true;
+ }
+ 
+ void
++SweetHIDTouch::touchTestFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	SweetHIDTouch *self = (SweetHIDTouch *)owner;
++	const int steps = 12;                   /* 12 moves, 16 ms apart: ~0.2 s, ~1300 px */
++	int y = SWEET_TOUCH_PANEL_H - 60 - (int)self->fTouchTestStep * 110;
++
++	if (self->fTouchTestStep == 0) {
++		IOLog("SWEET HID: test swipe %u\n", self->fTouchTestCount + 1);
++		self->touch(0, true, 540, y);
++	} else if (self->fTouchTestStep <= (uint32_t)steps) {
++		self->touch(0, true, 540, y);
++	} else {
++		self->touch(0, false, 540, y + 110);
++		self->fTouchTestStep = 0;
++		if (++self->fTouchTestCount < 30) {
++			sender->setTimeoutMS(20000);
++		}
++		return;
++	}
++	self->fTouchTestStep++;
++	sender->setTimeoutMS(16);
++}
++
++void
+ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ {
+ 	uint64_t now = mach_absolute_time();

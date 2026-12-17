@@ -1,0 +1,162 @@
+From 5f19b4d721b8003511c0fb30bc08cf327183b08d Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 08:33:04 -0600
+Subject: [PATCH] 0937 kernel applies root patches from /chosen sweet-patches
+ before launchd
+
+---
+ bsd/conf/files         |   1 +
+ bsd/kern/kern_exec.c   |   6 +++
+ bsd/kern/sweet_patch.c | 111 +++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 118 insertions(+)
+ create mode 100644 bsd/kern/sweet_patch.c
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index fe45820..1f233ee 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -105,6 +105,7 @@ bsd/dev/random/randomdev.c		standard
+ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/sweet_sample.c			standard
++bsd/kern/sweet_patch.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_a8input.c			standard
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index afd64a3..5cd9f78 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8144,6 +8144,12 @@ load_init_program(proc_t p)
+ 
+ 	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
+ 	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
++#if defined(SWEET)
++	{
++		extern void sweet_apply_root_patches(void);     /* xnu 0937: root patches from /chosen before launchd */
++		sweet_apply_root_patches();
++	}
++#endif
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();
+ #endif /* CONFIG_MEMORYSTATUS */
+diff --git a/bsd/kern/sweet_patch.c b/bsd/kern/sweet_patch.c
+new file mode 100644
+index 0000000..ae1fbe0
+--- /dev/null
++++ b/bsd/kern/sweet_patch.c
+@@ -0,0 +1,111 @@
++/*
++ * Project Beryllium (xnu 0937): root patches applied by the kernel at boot, before launchd runs.
++ *
++ * The patch list rides in the boot image's device tree (/chosen "sweet-patches", built by tools/sweetpatch.py from a
++ * JSON file), so changing patches only needs a BOOT flash, not a 17 GB root rewrite. Format (little endian):
++ *   "SWPATCH1" u32 count, then per entry: u16 path_len, path (no NUL), u64 offset, u32 len, old[len], new[len]
++ * Each entry is written only if the file still holds `old` at `offset`; `new` already there = skipped; anything else is
++ * refused. Every result goes to the console ring ("SWEET PATCH ..."). Boot-arg sweetpatch=0 turns it off.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/vnode.h>
++#include <sys/fcntl.h>
++#include <sys/uio.h>
++#include <sys/mount.h>
++#include <sys/kauth.h>
++#include <kern/kalloc.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern void sweet_logf(const char *fmt, ...);
++void sweet_apply_root_patches(void);
++
++static int
++sweet_patch_one(const char *path, uint64_t off, uint32_t len, const uint8_t *old, const uint8_t *new)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int err = vnode_open(path, FREAD | FWRITE | O_NOFOLLOW, 0, 0, &vp, ctx);
++	if (err) {
++		sweet_logf("SWEET PATCH: %s: open failed %d\n", path, err);
++		return err;
++	}
++	uint8_t *cur = kalloc_data(len, Z_WAITOK);
++	int resid = 0;
++	err = vn_rdwr(UIO_READ, vp, (caddr_t)cur, (int)len, (off_t)off, UIO_SYSSPACE, IO_NOCACHE, vfs_context_ucred(ctx),
++	    &resid, vfs_context_proc(ctx));
++	if (!err && resid) {
++		err = EIO;
++	}
++	if (err) {
++		sweet_logf("SWEET PATCH: %s @0x%llx: read failed %d\n", path, off, err);
++	} else if (memcmp(cur, new, len) == 0) {
++		sweet_logf("SWEET PATCH: %s @0x%llx (%u bytes): already applied\n", path, off, len);
++	} else if (memcmp(cur, old, len) != 0) {
++		sweet_logf("SWEET PATCH: %s @0x%llx (%u bytes): original bytes differ, NOT patched\n", path, off, len);
++		err = EINVAL;
++	} else {
++		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)new, (int)len, (off_t)off, UIO_SYSSPACE,
++		    IO_NOCACHE | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
++		sweet_logf("SWEET PATCH: %s @0x%llx (%u bytes): %s (%d)\n", path, off, len, err ? "WRITE FAILED" : "applied", err);
++	}
++	kfree_data(cur, len);
++	vnode_close(vp, FREAD | FWRITE, ctx);
++	return err;
++}
++
++void
++sweet_apply_root_patches(void)
++{
++	uint32_t on = 1;
++	DTEntry chosen;
++	const void *blob = NULL;
++	unsigned int size = 0;
++
++	PE_parse_boot_argn("sweetpatch", &on, sizeof(on));
++	if (!on || SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "sweet-patches", &blob, &size) != kSuccess || size < 12) {
++		return;
++	}
++	const uint8_t *p = blob, *end = p + size;
++	if (memcmp(p, "SWPATCH1", 8) != 0) {
++		sweet_logf("SWEET PATCH: bad blob magic\n");
++		return;
++	}
++	uint32_t count;
++	memcpy(&count, p + 8, 4);
++	p += 12;
++	uint32_t ok = 0;
++	for (uint32_t i = 0; i < count; i++) {
++		uint16_t plen;
++		uint64_t off;
++		uint32_t len;
++		char path[MAXPATHLEN];
++		if (p + 2 > end) {
++			break;
++		}
++		memcpy(&plen, p, 2);
++		p += 2;
++		if (plen == 0 || plen >= sizeof(path) || p + plen + 12 > end) {
++			sweet_logf("SWEET PATCH: entry %u malformed\n", i);
++			break;
++		}
++		memcpy(path, p, plen);
++		path[plen] = 0;
++		p += plen;
++		memcpy(&off, p, 8);
++		memcpy(&len, p + 8, 4);
++		p += 12;
++		if (len == 0 || len > 65536 || p + 2 * (size_t)len > end) {
++			sweet_logf("SWEET PATCH: entry %u (%s) bad length %u\n", i, path, len);
++			break;
++		}
++		if (sweet_patch_one(path, off, len, p, p + len) == 0) {
++			ok++;
++		}
++		p += 2 * (size_t)len;
++	}
++	sweet_logf("SWEET PATCH: %u/%u entries applied or already present\n", ok, count);
++}
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,38 @@
+--- a/bsd/dev/sweet_a8audio.c
++++ b/bsd/dev/sweet_a8audio.c
+@@ -59,6 +59,7 @@
+ #endif
+ #include <sys/conf.h>
+ #include <sys/uio.h>
++#include <sys/proc.h>      /* xnu 1005: proc_name */
+ #include <sys/ioccom.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+@@ -1266,6 +1267,14 @@
+ static int
+ sa_open(dev_t dev, int flags, int devtype, struct proc *p)
+ {
++	/* xnu 1005: who opens the speaker (iOS 26: is SweetAudio.driver loaded by audiomxd at all?) */
++	static int sa_opens_said;
++	if (sa_opens_said++ < 8) {
++		char name[32] = "?";
++		proc_name(proc_pid(p), name, sizeof(name));
++		printf("SWEET AUDIO: /dev/sweet-audio opened by %s[%d] (speaker %s)\n", name, proc_pid(p),
++		    sa_serving ? "serving" : "not up yet");
++	}
+ 	return 0;                       /* opens before the speaker is up too: writes are dropped until then */
+ }
+ 
+@@ -1281,6 +1290,12 @@
+ 	int16_t buf[1024];
+ 	int err = 0;
+ 
++	/* xnu 1005: the first write, then every 2^n-th (how much sound iOS sends) */
++	static uint64_t sa_writes;
++	if (((++sa_writes) & (sa_writes - 1)) == 0) {
++		printf("SWEET AUDIO: write #%llu of %lld bytes (speaker %s, %llu bytes dropped so far)\n", sa_writes,
++		    (long long)uio_resid(uio), sa_serving ? "serving" : "not up", sa_dropped);
++	}
+ 	if (!sa_serving) {              /* the speaker is not up yet: take the sound and drop it */
+ 		user_ssize_t r = uio_resid(uio);
+ 		sa_dropped += (uint64_t)r;

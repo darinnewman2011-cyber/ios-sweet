@@ -1,0 +1,73 @@
+diff --git a/bsd/dev/sweet_a8power.c b/bsd/dev/sweet_a8power.c
+--- a/bsd/dev/sweet_a8power.c
++++ b/bsd/dev/sweet_a8power.c
+@@ -250,6 +250,48 @@
+ 	lck_mtx_unlock(&a8pw_lock);
+ }
+ 
++/*
++ * xnu 1000: the USB-C data lines. On the A8 they reach the SoC's USB PHY only through the S2MU004's MUIC switch
++ * (I2C1 0x3D): MUIC_CTRL1 0xC7 (bit 2 MANUAL_SW: 0 = manual switching, as this phone's kernel runs it --
++ * CONFIG_MUIC_S2MU004_ENABLE_AUTOSW is not set, so Samsung's driver writes CTRL1 = 0x13), MUIC_SW_CTRL 0xCA
++ * (D- 7:5, D+ 4:2: 1 = USB, 2 = UART, 0 = open; bit 1 VBUS to charger, bit 0 OTG). Samsung's com_to_usb writes
++ * SW_CTRL = 0x24 | the current low two bits (MANSW_USB). Facts from drivers/muic/s2mu004-muic.c and
++ * include/linux/muic/s2mu004-muic.h (SM-A530F kernel, read for facts only). sweet_usb.c calls this with sweetusb=2:
++ * after r26 test8b the PHY ran ("PLL locked") but DSTS said disconnected (link state 4): the lines were not routed.
++ */
++#define MUIC_CTRL1      0xc7u
++#define MUIC_SW_CTRL    0xcau
++int sweet_a8_muic_usb(void);
++int
++sweet_a8_muic_usb(void)
++{
++	uint8_t c1 = 0, sw = 0, c1a = 0, swa = 0;
++	int error;
++
++	if (!ready && (error = sweet_a8_power_init()) != 0) {
++		printf("SWEET A8 MUIC: power/I2C not ready (%d)\n", error);
++		return error;
++	}
++	lck_mtx_lock(&a8pw_lock);
++	if ((error = reg_read(i2c1, CHG_ADDR, MUIC_CTRL1, &c1, 1)) || (error = reg_read(i2c1, CHG_ADDR, MUIC_SW_CTRL, &sw, 1))) {
++		lck_mtx_unlock(&a8pw_lock);
++		printf("SWEET A8 MUIC: read failed (%d)\n", error);
++		return error;
++	}
++	if (c1 & 0x04u) {                               /* automatic switching: hand the switch to MANSW */
++		(void)reg_write(i2c1, CHG_ADDR, MUIC_CTRL1, (uint8_t)(c1 & ~0x04u));
++	}
++	if ((sw & 0xfcu) != 0x24u) {
++		(void)reg_write(i2c1, CHG_ADDR, MUIC_SW_CTRL, (uint8_t)(0x24u | (sw & 0x03u)));
++	}
++	(void)reg_read(i2c1, CHG_ADDR, MUIC_CTRL1, &c1a, 1);
++	(void)reg_read(i2c1, CHG_ADDR, MUIC_SW_CTRL, &swa, 1);
++	lck_mtx_unlock(&a8pw_lock);
++	printf("SWEET A8 MUIC: CTRL1 %#x -> %#x, SW_CTRL %#x -> %#x (D-/D+ %s)\n", c1, c1a, sw, swa,
++	    (swa & 0xfcu) == 0x24u ? "to USB" : "NOT on USB");
++	return (swa & 0xfcu) == 0x24u ? 0 : EIO;
++}
++
+ void
+ sweet_a8_vibrate(unsigned ms)
+ {
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -114,6 +114,7 @@
+ #define A8_USB30DRD_USER_MUX    0x0180
+ #define A8_PMU_PA               0x11c80000
+ #define A8_PMU_PHY_USB20        0x0674          /* bit 0: PHY enable (isolation off) */
++extern int sweet_a8_muic_usb(void);       /* sweet_a8power.c (xnu 1000): D+/D- to the SoC's USB */
+ #define A8_USBCON_PA            0x135d0000
+ #define A8_USBCON_SIZE          0x200
+ #define A8_DWC3_PA              0x13600000
+@@ -255,6 +256,9 @@
+ 				printf("SWEET USB: PMU PHY_CTRL_USB20 0x%08x -> 0x%08x\n", v, usb_rd(pmu, A8_PMU_PHY_USB20));
+ 			}
+ 		}
++	}
++	if (enabled >= 2) {
++		(void)sweet_a8_muic_usb();      /* xnu 1000: route the USB-C data lines to the PHY first */
+ 	}
+ 	for (unsigned i = 0; i < sizeof(a8_usb_gate) / sizeof(a8_usb_gate[0]); i++) {
+ 		r = usb_rd(fsys, a8_usb_gate[i].off);

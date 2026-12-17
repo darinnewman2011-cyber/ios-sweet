@@ -1,0 +1,44 @@
+From d5f01326176fa1964ef01274ffcbe54d7e4e8600 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 14:24:01 -0600
+Subject: [PATCH] 0955 SweetSurface: file-scope extern C declarations
+
+---
+ iokit/Kernel/arm/SweetSurface.cpp | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 10ab6a8..01ccd6a 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -77,6 +77,9 @@ static uint32_t      sweet_surface_creates_logged;
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
++extern "C" void sweet_logf(const char *fmt, ...);
++extern "C" void proc_selfname(char *buf, int size);
++
+ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+ 
+ void
+@@ -401,7 +404,7 @@ IOCoreSurfaceRoot::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
+ 	registerService();
+ 	IOLog("SWEET SURF: IOCoreSurfaceRoot registered\n");
+-	{ extern "C" void sweet_logf(const char *fmt, ...); sweet_logf("SWEET SURF: IOCoreSurfaceRoot registered (xnu 0953)\n"); }
++	sweet_logf("SWEET SURF: IOCoreSurfaceRoot registered (xnu 0953)\n");
+ 	return true;
+ }
+ 
+@@ -454,8 +457,6 @@ IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt3
+ {
+ 	{
+ 		/* xnu 0953: who opens the surface root (iOS 26 IOSurface says "open failed: 00000000") */
+-		extern "C" void sweet_logf(const char *fmt, ...);
+-		extern "C" void proc_selfname(char *buf, int size);
+ 		static int n;
+ 		if (n++ < 40) {
+ 			char name[32];
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,20 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -876,6 +876,17 @@
+ 			stats.packets_in = 1;
+ 			stats.bytes_in = len;
+ 			ud.rx_frames++;
++			/* xnu 1017: the first frames in, as seen before ifnet_input (Mac -> phone IP got no answer, test 26) */
++			{
++				static unsigned rx_said;
++				const uint8_t *f = (const uint8_t *)frame_header;
++				if (rx_said++ < 24) {
++					printf("SWEET USB: rx #%u len %u dst %02x:%02x:%02x:%02x:%02x:%02x type %02x%02x%s\n", rx_said, len,
++					    f[0], f[1], f[2], f[3], f[4], f[5], f[12], f[13],
++					    (f[12] == 0x08 && f[13] == 0x06) ? (f[21] == 1 ? " ARP request" : " ARP reply") :
++					    (f[12] == 0x08 && f[13] == 0x00) ? (f[23] == 1 ? " ICMP" : f[23] == 6 ? " TCP" : f[23] == 17 ? " UDP" : " IPv4") : "");
++				}
++			}
+ 			ifnet_input(ud.ifp, m, &stats);
+ 		} else if (m != NULL) {
+ 			mbuf_freem(m);

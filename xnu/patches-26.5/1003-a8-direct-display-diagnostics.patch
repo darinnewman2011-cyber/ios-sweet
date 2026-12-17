@@ -1,0 +1,40 @@
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -93,7 +93,7 @@
+  * every Metal process has this service open anyway. At most 4000 lines a boot, then one line saying so.
+  */
+ #define kSweetLogMax            480
+-#define kSweetLogLines          4000
++#define kSweetLogLines          40000   /* xnu 1003: was 4000; backboardd's first frame came after the cap */
+ static SInt32 sweet_mali_log_lines;
+ 
+ struct drm_panfrost_submit {
+@@ -1006,6 +1006,12 @@
+ 			ret = kIOReturnNotFound;
+ 		} else {
+ 			shown->gpuShown = shown->gpuFence;
++			/* xnu 1003: the first requests (direct display: the Metal driver's frame scaled into the panel) */
++			static SInt32 sweet_shown_said;
++			if (OSIncrementAtomic(&sweet_shown_said) < 6) {
++				IOLog("SWEET MALI: %s[%d] says IOSurface %u is on the panel (job %llu)\n", fName, fPid,
++				    r.shown.surface, shown->gpuFence);
++			}
+ 			shown->release();
+ 		}
+ 		break;
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -762,6 +762,13 @@
+ 			continue;
+ 		}
+ #if defined(SWEET_JACKPOTLTE)
++		/* xnu 1003: why a single-layer frame still gets the CPU copy (the first few) */
++		if (fFit && mask == (1u << layer) && s->gpuShown != s->gpuFence) {
++			static uint32_t sweet_fb_not_shown_said;
++			if (sweet_fb_not_shown_said++ < 6) {
++				IOLog("SWEET FB: surface %u copied by the CPU: GPU job %llu, shown %llu\n", id, s->gpuFence, s->gpuShown);
++			}
++		}
+ 		if (fFit && mask == (1u << layer) && sweet_mali_surface_shown(s)) {
+ 			/* (libredwood-gl had the GPU scale this picture into the panel: G8) */
+ 			if (sweet_fb_gpu_shown++ == 0) {

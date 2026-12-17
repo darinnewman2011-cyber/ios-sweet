@@ -1,0 +1,103 @@
+From f5ee762f324996e8a192d554d7676aca589e71c0 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 07:49:45 -0600
+Subject: [PATCH] 0933 hold auto-reboot while SpringBoard runs
+
+---
+ bsd/dev/sweet_sample.c | 24 ++++++++++++++++++++++++
+ osfmk/kern/startup.c   | 30 ++++++++++++++++++++++++++++--
+ 2 files changed, 52 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index be132a1..f755dff 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -151,6 +151,30 @@ sweet_ring_to_file(void)
+ 	kfree_data(buf, 16384);
+ }
+ 
++
++/* xnu 0933: seconds the oldest live process named `name` has run, -1 if none (holds the test auto-reboot). */
++int sweet_proc_alive_secs(const char *name);
++int
++sweet_proc_alive_secs(const char *name)
++{
++	struct timeval now;
++	proc_t p;
++	int best = -1;
++
++	microtime(&now);
++	proc_list_lock();
++	ALLPROC_FOREACH(p) {
++		if (strncmp(p->p_comm, name, MAXCOMLEN) == 0 && !(p->p_lflag & P_LEXIT)) {
++			int s = (int)(now.tv_sec - p->p_start.tv_sec);
++			if (s > best) {
++				best = s;
++			}
++		}
++	}
++	proc_list_unlock();
++	return best;
++}
++
+ static void
+ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index 793edf5..74beb15 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -728,6 +728,32 @@ void sweet_a8_reboot_recovery(void) __dead2;
+ /* on-screen marks after the heartbeat: the log stops there when the kernel hangs hard (xnu18 bring-up) */
+ #define SWEET_MARK(n, label) sweet_early_mark((n), (label))
+ 
++/*
++ * xnu 0933: once SpringBoard has run 60 s, hold the test auto-reboot (sweetreboot) so a first-boot app cache rebuild
++ * (lsd) is not cut off; at most until sweetholdmax seconds of uptime (default 2700 = 45 min).
++ */
++static bool
++sweet_hold_reboot(void)
++{
++	extern int sweet_proc_alive_secs(const char *name);
++	extern void sweet_logf(const char *fmt, ...);
++	static uint32_t hold_max = 0xffffffffu, logged;
++	if (hold_max == 0xffffffffu) {
++		hold_max = 2700;
++		(void)PE_parse_boot_argn("sweetholdmax", &hold_max, sizeof(hold_max));
++	}
++	int sb = sweet_proc_alive_secs("SpringBoard");
++	if (sb >= 60 && sweet_boot_hb_secs < hold_max) {
++		if (sweet_boot_hb_secs >= logged + 60) {
++			logged = sweet_boot_hb_secs;
++			sweet_logf("SWEET A8: SpringBoard up %d s: holding the auto-reboot (app cache rebuild), %us/%us\n",
++			    sb, sweet_boot_hb_secs, hold_max);
++		}
++		return true;
++	}
++	return false;
++}
++
+ static void
+ sweet_boot_hb(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ {
+@@ -743,7 +769,7 @@ sweet_boot_hb(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ 			reboot_after = 0;
+ 			(void)PE_parse_boot_argn("sweetreboot", &reboot_after, sizeof(reboot_after));
+ 		}
+-		if (reboot_after && sweet_boot_hb_secs >= reboot_after) {
++		if (reboot_after && sweet_boot_hb_secs >= reboot_after && !sweet_hold_reboot()) {
+ 			printf("SWEET A8: %us reached (sweetreboot): back to TWRP\n", sweet_boot_hb_secs);
+ 			sweet_a8_snapshot();
+ 			sweet_a8_reboot_recovery();
+@@ -754,7 +780,7 @@ sweet_boot_hb(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ 	    (int)t->block_hint);
+ 	sweet_early_kick();
+ 	sweet_a8_snapshot();
+-	if (sweet_boot_reboot_secs && sweet_boot_hb_secs >= sweet_boot_reboot_secs) {
++	if (sweet_boot_reboot_secs && sweet_boot_hb_secs >= sweet_boot_reboot_secs && !sweet_hold_reboot()) {
+ 		printf("SWEET A8: %us up, rebooting into TWRP (sweetreboot)\n", sweet_boot_hb_secs);
+ 		sweet_a8_reboot_recovery();
+ 	}
+-- 
+2.50.1 (Apple Git-155)
+

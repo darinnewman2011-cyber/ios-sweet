@@ -1,0 +1,30 @@
+From 1cac9a0b2265030b606c8d21ab630c807c4b800a Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 07:33:21 -0600
+Subject: [PATCH] 0932 AKS sel 107
+
+---
+ iokit/Kernel/arm/SweetKeyStore.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index 5e11f81..5970494 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -228,6 +228,13 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		args->scalarOutputCount = 0;
+ 		ret = sweet_aks_device_state(args);
+ 		break;
++	case 107:
++		/* iOS 26 keybagd asks this once at start (one scalar out); unanswered it stops keybagd's setup, and
++		 * usermanagerd then never finishes (no personas -> no containers). Answer 0. */
++		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++			args->scalarOutput[i] = 0;
++		}
++		break;
+ 	default:
+ 		ret = kIOReturnUnsupported;
+ 		break;
+-- 
+2.50.1 (Apple Git-155)
+

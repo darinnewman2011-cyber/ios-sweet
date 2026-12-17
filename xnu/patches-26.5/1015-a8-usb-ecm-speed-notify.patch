@@ -1,0 +1,53 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -702,11 +702,32 @@
+ static void ud_rx_arm(void);
+ static void ud_tx_kick_locked(void);
+ static void ud_link_event(bool up);
++
++/* xnu 1015: after NETWORK_CONNECTION comes CONNECTION_SPEED_CHANGE, as Linux's f_ecm.c (ecm_do_notify: CONNECT, then
++ * SPEED with two le32 bit rates). macOS's AppleUserECM kept the link "inactive" (IOLinkStatus 1, IOLinkSpeed 0) with
++ * the connection notification alone (test 24). */
++static int ud_notify_next;              /* 1: the speed notification goes after the current one */
++static void
++ud_notify_speed(void)
++{
++	uint8_t *n = (uint8_t *)(ud.dma + UD_NOTIFY);
++	n[0] = 0xa1; n[1] = 0x2a;       /* CONNECTION_SPEED_CHANGE */
++	n[2] = 0; n[3] = 0;
++	n[4] = 0; n[5] = 0;             /* interface 0 */
++	n[6] = 8; n[7] = 0;             /* 8 bytes: downlink, uplink bit rate */
++	uint32_t bps = 480000000u;
++	for (int i = 0; i < 4; i++) {
++		n[8 + i] = (uint8_t)(bps >> (8 * i));
++		n[12 + i] = (uint8_t)(bps >> (8 * i));
++	}
++	ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 16, TRBCTL_NORMAL);
++}
+ 
+ /* NETWORK_CONNECTION notification: the host brings its link up on it. */
+ static void
+ ud_notify_connected(void)
+ {
++	ud_notify_next = 1;
+ 	uint8_t *n = (uint8_t *)(ud.dma + UD_NOTIFY);
+ 	n[0] = 0xa1; n[1] = 0x00;       /* NETWORK_CONNECTION */
+ 	n[2] = 1; n[3] = 0;             /* connected */
+@@ -1075,6 +1096,17 @@
+ 		lck_mtx_unlock(ud.lock);
+ 		return;
+ 	}
++	if (ep == EP_INT) {
++		static unsigned int_said;
++		if (int_said++ < 12) {
++			printf("SWEET USB: interrupt endpoint event 0x%08x (type %u, status %u)\n", ev, type, status);
++		}
++		if (type == 1 && ud_notify_next) {      /* XferComplete of NETWORK_CONNECTION: the speed next */
++			ud_notify_next = 0;
++			ud_notify_speed();
++		}
++		return;
++	}
+ 	if (ep > 1) {
+ 		return;
+ 	}

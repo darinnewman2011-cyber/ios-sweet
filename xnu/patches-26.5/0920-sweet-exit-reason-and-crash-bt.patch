@@ -1,0 +1,65 @@
+From fba84e55c9fab524b6c7eaa19eeedf2b9676d176 Mon Sep 17 00:00:00 2001
+From: Darin <darin@Darins-MacBook-Pro.local>
+Date: Wed, 25 Nov 2026 03:40:18 -0600
+Subject: [PATCH] 0920 exit reason + EXC_CRASH user backtrace
+
+---
+ bsd/kern/kern_exit.c   | 14 ++++++++++++++
+ osfmk/kern/exception.c | 16 ++++++++++++++++
+ 2 files changed, 30 insertions(+)
+
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 8da5283..6653900 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2333,6 +2333,20 @@ proc_exit(proc_t p)
+ 
+ 	uth = current_uthread();
+ 
++#if defined(SWEET)
++	{
++		extern void sweet_logf(const char *fmt, ...);
++		static int sweet_pexit_n;
++		int xs = p->p_xstat;
++		if ((WIFSIGNALED(xs) || WEXITSTATUS(xs) != 0 || p->p_exit_reason != OS_REASON_NULL) && sweet_pexit_n++ < 200) {
++			char *desc = p->p_exit_reason ? exit_reason_get_string_desc(p->p_exit_reason) : NULL;
++			sweet_logf("SWEET PEXIT: %s[%d] sig %d status %d ns %d code 0x%llx desc %.200s\n", p->p_name, proc_getpid(p),
++			    WIFSIGNALED(xs) ? WTERMSIG(xs) : 0, WEXITSTATUS(xs),
++			    p->p_exit_reason ? (int)p->p_exit_reason->osr_namespace : -1,
++			    p->p_exit_reason ? p->p_exit_reason->osr_code : 0ULL, desc ? desc : "-");
++		}
++	}
++#endif
+ 	proc_lock(p);
+ 	proc_transstart(p, 1, 0);
+ 	if (!(p->p_lflag & P_LEXIT)) {
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 48f21d8..2ef5849 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -933,6 +933,22 @@ exception_triage(
+ 			proc_selfname(name, sizeof(name));
+ 			sweet_logf("SWEET EXC: %s[%d] exc %d code 0x%llx 0x%llx from %p\n", name, proc_selfpid(), exception,
+ 			    code[0], codeCnt > 1 ? code[1] : 0, __builtin_return_address(0));
++			if (exception == EXC_CRASH) {
++				extern struct arm_saved_state *find_user_regs(thread_t);
++				struct arm_saved_state *us = find_user_regs(thread);
++				if (us != NULL) {
++					uint64_t fp = get_saved_state_fp(us), fr[2];
++					sweet_logf("SWEET BT: %s pc 0x%llx lr 0x%llx", name, get_saved_state_pc(us), get_saved_state_lr(us));
++					for (int i = 0; i < 14 && fp != 0 && (fp & 7) == 0; i++) {
++						if (copyin((user_addr_t)fp, fr, sizeof(fr))) {
++							break;
++						}
++						sweet_logf(" 0x%llx", fr[1]);
++						fp = fr[0];
++					}
++					sweet_logf("\n");
++				}
++			}
+ 		}
+ 	}
+ #endif
+-- 
+2.50.1 (Apple Git-155)
+

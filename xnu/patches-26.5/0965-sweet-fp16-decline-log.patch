@@ -1,0 +1,22 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1439,8 +1439,19 @@
+ 	bool fhm_e = (w & 0xBFC0F400) == 0x0F800000 || (w & 0xBFC0F400) == 0x0F804000 ||
+ 	             (w & 0xBFC0F400) == 0x2F808000 || (w & 0xBFC0F400) == 0x2F80C000;
+ 	if (!(sc2 || sc1 || scmp || sccmp || scsel || simm || s3 || sconv || v3 || v2 || vel || s3s || svel || sv2 || vimm || spair || fhm_v || fhm_e)) {
++		/* xnu 0965: an undefined instruction in the SIMD/FP encoding space that no FP16 class claims: name it
++		 * once, so a SIGILL can be told apart from an emulator bug (r26-gl4: 0x5f309001 with 0962 present) */
++		if ((w & 0x0E000000) == 0x0E000000) {
++			f16_unhandled(w);
++		}
+ 		return false;
+ 	}
++	if (svel) {
++		static int sweet_svel_seen;
++		if (sweet_svel_seen++ < 4) {
++			printf("SWEET FP16: scalar by-element 0x%08x emulated (%d)\n", w, sweet_svel_seen);
++		}
++	}
+ 	if (sc1 && ((w >> 15) & 63) >= 4 && ((w >> 15) & 63) <= 7) {
+ 		return false;   /* FCVT h->s/d exist on ARMv8.0: not ours */
+ 	}

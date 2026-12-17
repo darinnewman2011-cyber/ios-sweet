@@ -1,0 +1,22 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-11-26 00:04:27
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-11-26 00:04:28
+@@ -647,12 +647,17 @@
+ 		break;
+ 	case kSweetFBSwapEnd: {
+ 		uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
++		/* xnu 0967: iOS 26's IOMobileFramebuffer (kern_SwapEnd: object+0x18, 0x588 bytes) puts 0x48 new bytes
++		 * in front of iOS 16's 0x46c record: kern_SwapSetLayer writes the surface ids at record 0x9c (16: 0x54),
++		 * the enable mask at 0x14c (0x104) and the rectangles at 0xac/0x10c (0x64/0xc4). Read past them, or
++		 * every iOS 26 frame looks like a swap with no layer (r26-gl6: "hidden after 3 swaps", nothing drawn). */
++		size_t skip = args->structureInputSize >= 0x588 ? 0x48 : 0;
+ 		if (args->structureInputDescriptor != NULL ||
+-		    args->structureInputSize < SWEET_FB_SWAP_REC_SIZE) {
++		    args->structureInputSize < SWEET_FB_SWAP_REC_SIZE + skip) {
+ 			ret = kIOReturnBadArgument;
+ 			break;
+ 		}
+-		memcpy(rec, args->structureInput, sizeof(rec));
++		memcpy(rec, (const uint8_t *)args->structureInput + skip, sizeof(rec));
+ 		fFB->swap(rec);
+ 		break;
+ 	}

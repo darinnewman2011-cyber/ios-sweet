@@ -1,0 +1,42 @@
+From 050e59e74802225f59f93b864d3ca206705ee92a Mon Sep 17 00:00:00 2001
+From: Darin <darin@Darins-MacBook-Pro.local>
+Date: Wed, 25 Nov 2026 05:10:16 -0600
+Subject: [PATCH] 0924 containermanagerd syscall error logger
+
+---
+ bsd/dev/arm/systemcalls.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 0906700..e54bb11 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -181,6 +181,25 @@ unix_syscall(
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+ 
++#if defined(SWEET)
++	if (error != 0 && error != ERESTART && error != EJUSTRETURN && proc != NULL &&
++	    strncmp(proc->p_comm, "containermanager", 16) == 0) {
++		extern void sweet_logf(const char *fmt, ...);
++		static int sweet_sc_n;
++		if (sweet_sc_n++ < 160) {
++			char str[80];
++			size_t done = 0;
++			uint64_t a0 = uthread->uu_arg[0];
++			str[0] = 0;
++			if (a0 >= 0x100000000ULL && a0 < 0x7fffffffffULL &&
++			    copyinstr((user_addr_t)a0, str, sizeof(str), &done) != 0) {
++				str[0] = 0;
++			}
++			sweet_logf("SWEET SC: %s[%d] sys %d err %d a0 0x%llx a1 0x%llx a2 0x%llx \"%s\"\n", proc->p_comm, pid, code, error,
++			    a0, (uint64_t)uthread->uu_arg[1], (uint64_t)uthread->uu_arg[2], str);
++		}
++	}
++#endif
+ #if CONFIG_MACF
+ skip_syscall:
+ #endif /* CONFIG_MACF */
+-- 
+2.50.1 (Apple Git-155)
+

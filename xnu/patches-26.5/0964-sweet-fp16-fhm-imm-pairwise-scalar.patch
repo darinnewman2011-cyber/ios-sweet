@@ -1,0 +1,85 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1427,7 +1427,18 @@
+ 	 * iOS 26 SpringBoard died 4x on 0x5f309001 = fmul h1, h0, v0.h[3] (r26-gl1). */
+ 	bool svel  = (w & 0xDFC00400) == 0x5F000000 && (((w >> 12) & 15) == 1 || ((w >> 12) & 15) == 5 || ((w >> 12) & 15) == 9);
+ 	bool s3s   = (w & 0xDF60C400) == 0x5E400400;
+-	if (!(sc2 || sc1 || scmp || sccmp || scsel || simm || s3 || sconv || v3 || v2 || vel || s3s || svel)) {
++	/* xnu 0964: the rest of the FP16 forms iOS 26 QuartzCore/UIKit/CoreText use (found by scanning them):
++	 * scalar 2-reg misc (scvtf/ucvtf/frsqrte/frecpe/fcvt*s h,h ...), FMOV Vd.4H/8H #imm, scalar pairwise
++	 * (faddp/fmaxp/fminp/fmaxnmp/fminnmp h, v.2h), and FHM's FMLAL/FMLAL2/FMLSL/FMLSL2 (vector and by element). */
++	bool sv2   = (w & 0xDF7E0C00) == 0x5E780800;
++	bool vimm  = (w & 0xBFF8FC00) == 0x0F00FC00;
++	uint32_t pw = w & 0xFFFFFC00;
++	bool spair = pw == 0x5E30C800 || pw == 0x5E30D800 || pw == 0x5E30F800 || pw == 0x5EB0C800 || pw == 0x5EB0F800;
++	bool fhm_v = (w & 0xBFE0FC00) == 0x0E20EC00 || (w & 0xBFE0FC00) == 0x0EA0EC00 ||
++	             (w & 0xBFE0FC00) == 0x2E20CC00 || (w & 0xBFE0FC00) == 0x2EA0CC00;
++	bool fhm_e = (w & 0xBFC0F400) == 0x0F800000 || (w & 0xBFC0F400) == 0x0F804000 ||
++	             (w & 0xBFC0F400) == 0x2F808000 || (w & 0xBFC0F400) == 0x2F80C000;
++	if (!(sc2 || sc1 || scmp || sccmp || scsel || simm || s3 || sconv || v3 || v2 || vel || s3s || svel || sv2 || vimm || spair || fhm_v || fhm_e)) {
+ 		return false;
+ 	}
+ 	if (sc1 && ((w >> 15) & 63) >= 4 && ((w >> 15) & 63) <= 7) {
+@@ -1589,8 +1600,11 @@
+ 			/* FMUL by element is u=0 here; table above maps it through 0x13 */
+ 		}
+ 		kind = (s3s || svel) ? H : (qf ? V8 : V4);
+-	} else if (v2) {
++	} else if (v2 || sv2) {
+ 		bool qf = (w >> 30) & 1, u = (w >> 29) & 1, a = (w >> 23) & 1;
++		if (sv2) {
++			qf = false;     /* scalar: lane 0 of the vector form */
++		}
+ 		unsigned op = (w >> 12) & 31;
+ 		switch (u << 6 | a << 5 | op) {
+ 		case 0x18: V2F("frintn"); break;
+@@ -1624,6 +1638,49 @@
+ 		case 0x5D: F16_RUN(" uxtl v4.4s,v0.4h\n uxtl2 v5.4s,v0.8h\n ucvtf v4.4s,v4.4s\n ucvtf v5.4s,v5.4s\n" F16_NARROW_F); break;
+ 		default: ok = false; break;
+ 		}
++		kind = sv2 ? H : (qf ? V8 : V4);
++	} else if (vimm) {
++		unsigned i8 = ((w >> 16) & 7) << 5 | ((w >> 5) & 31);
++		unsigned e = ((~i8 >> 6) & 1) << 4 | (((i8 >> 6) & 1) ? 3u : 0u) << 2 | ((i8 >> 4) & 3);
++		uint16_t h = (uint16_t)(((i8 >> 7) & 1) << 15 | e << 10 | (i8 & 15) << 6);
++		for (int i = 0; i < 8; i++) {
++			out |= (uint128_t)h << (16 * i);
++		}
++		kind = ((w >> 30) & 1) ? V8 : V4;
++	} else if (spair) {
++		uint128_t v = q[rn];
++		in[0] = (uint16_t)v;
++		in[1] = (uint16_t)(v >> 16);
++		bool mn = (w >> 23) & 1;
++		switch ((w >> 12) & 15) {
++		case 0xD: S2("fadd"); break;
++		case 0xC: if (mn) { S2("fminnm"); } else { S2("fmaxnm"); } break;
++		default:  if (mn) { S2("fmin"); } else { S2("fmax"); } break;
++		}
++		kind = H;
++	} else if (fhm_v || fhm_e) {
++		bool qf = (w >> 30) & 1, second = (w >> 29) & 1;
++		bool sub = fhm_v ? ((w >> 23) & 1) : ((w >> 14) & 1);
++		unsigned n = qf ? 4 : 2, off = second ? n : 0;
++		uint128_t lanes = n == 4 ? (uint128_t)~0ull : (uint128_t)0xFFFFFFFFu;
++		in[0] = (q[rn] >> (16 * off)) & lanes;
++		if (fhm_v) {
++			in[1] = (q[rm] >> (16 * off)) & lanes;
++		} else {
++			unsigned idx = ((w >> 11) & 1) << 2 | ((w >> 21) & 1) << 1 | ((w >> 20) & 1);
++			uint16_t e = (uint16_t)(q[(w >> 16) & 15] >> (16 * idx));
++			in[1] = 0;
++			for (unsigned i = 0; i < n; i++) {
++				in[1] |= (uint128_t)e << (16 * i);
++			}
++		}
++		in[2] = q[rd];
++		/* half x half is exact in single, so one fused single-precision step is FMLAL's own rounding */
++		if (sub) {
++			F16_RUN(" fcvtl v4.4s,v0.4h\n fcvtl v6.4s,v1.4h\n fmls v2.4s,v4.4s,v6.4s\n mov v0.16b,v2.16b\n");
++		} else {
++			F16_RUN(" fcvtl v4.4s,v0.4h\n fcvtl v6.4s,v1.4h\n fmla v2.4s,v4.4s,v6.4s\n mov v0.16b,v2.16b\n");
++		}
+ 		kind = qf ? V8 : V4;
+ 	}
+ 

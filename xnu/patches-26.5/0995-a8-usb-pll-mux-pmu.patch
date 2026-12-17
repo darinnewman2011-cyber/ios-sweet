@@ -1,0 +1,66 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -96,6 +96,24 @@
+ #define A8_FSYS_SIZE            0x4000
+ #define A8_GATE_MANUAL          (1u << 20)
+ #define A8_GATE_CG_VAL          (1u << 21)
++/*
++ * xnu 0995: the USB 2.0 PHY's reference clock. ios108u's endpoint commands never completed because nothing fed
++ * the PHY core: its gate (CLK_FSYS_USB20PHY_CLKCORE, +0x200c) sits behind the USB PLL's output mux, and on the
++ * Exynos7885 the PLL is off and the mux on OSCCLK at boot (mainline Linux "Add USB support to Exynos7885",
++ * D. Virag 2024: pll_1418x 26 -> 50 MHz with M 400 P 13 S 4, mux bit 4 of PLL_CON0_PLL_USB; "the reference clock
++ * is unset by default"; PHY power in PMU +0x674). Fields from Samsung's cmucal-sfr.c (read for facts only):
++ * PLL_CON0_PLL_USB 0x1a0 = S 2:0, P 13:8, M 25:16, STABLE 29, ENABLE 31; PLL_LOCKTIME_PLL_USB 0x000 (20 bits).
++ */
++#define A8_PLL_USB_LOCK         0x0000
++#define A8_PLL_USB_CON0         0x01a0
++#define   PLLUSB_MPS            ((400u << 16) | (13u << 8) | 4u)
++#define   PLLUSB_FIELDS         ((0x3ffu << 16) | (0x3fu << 8) | 7u)
++#define   PLLUSB_MUX_PLL        (1u << 4)
++#define   PLLUSB_STABLE         (1u << 29)
++#define   PLLUSB_ENABLE         (1u << 31)
++#define A8_USB30DRD_USER_MUX    0x0180
++#define A8_PMU_PA               0x11c80000
++#define A8_PMU_PHY_USB20        0x0674          /* bit 0: PHY enable (isolation off) */
+ #define A8_USBCON_PA            0x135d0000
+ #define A8_USBCON_SIZE          0x200
+ #define A8_DWC3_PA              0x13600000
+@@ -206,6 +224,37 @@
+ 	if (fsys == 0) {
+ 		printf("SWEET USB: CMU_FSYS map failed\n");
+ 		return;
++	}
++	{
++		uint32_t con = usb_rd(fsys, A8_PLL_USB_CON0);
++		printf("SWEET USB: PLL_USB con0 0x%08x (%s, %s, mux %s) lock 0x%x; DRD ref user mux 0x%08x\n", con,
++		    (con & PLLUSB_ENABLE) ? "on" : "off", (con & PLLUSB_STABLE) ? "locked" : "unlocked",
++		    (con & PLLUSB_MUX_PLL) ? "PLL" : "OSCCLK", usb_rd(fsys, A8_PLL_USB_LOCK), usb_rd(fsys, A8_USB30DRD_USER_MUX));
++		if (enabled >= 2) {
++			if ((con & (PLLUSB_ENABLE | PLLUSB_FIELDS)) != (PLLUSB_ENABLE | PLLUSB_MPS)) {
++				a8_usb_wr(fsys, A8_PLL_USB_CON0, con & ~PLLUSB_MUX_PLL);     /* run from OSCCLK while it relocks */
++				a8_usb_wr(fsys, A8_PLL_USB_CON0, (con & ~(PLLUSB_MUX_PLL | PLLUSB_ENABLE)));
++				a8_usb_wr(fsys, A8_PLL_USB_LOCK, 13u * 200u);
++				a8_usb_wr(fsys, A8_PLL_USB_CON0, (con & ~(PLLUSB_MUX_PLL | PLLUSB_ENABLE | PLLUSB_FIELDS)) | PLLUSB_MPS);
++				a8_usb_wr(fsys, A8_PLL_USB_CON0, usb_rd(fsys, A8_PLL_USB_CON0) | PLLUSB_ENABLE);
++			}
++			int us = 0;
++			while (!(usb_rd(fsys, A8_PLL_USB_CON0) & PLLUSB_STABLE) && us < 20000) {
++				delay(10);
++				us += 10;
++			}
++			if (usb_rd(fsys, A8_PLL_USB_CON0) & PLLUSB_STABLE) {
++				a8_usb_wr(fsys, A8_PLL_USB_CON0, usb_rd(fsys, A8_PLL_USB_CON0) | PLLUSB_MUX_PLL);
++			}
++			printf("SWEET USB: PLL_USB -> 0x%08x after %d us (%s)\n", usb_rd(fsys, A8_PLL_USB_CON0), us,
++			    (usb_rd(fsys, A8_PLL_USB_CON0) & PLLUSB_STABLE) ? "locked, PHY core on the 50 MHz PLL" : "NO LOCK, mux left on OSCCLK");
++			vm_offset_t pmu = ml_io_map(A8_PMU_PA, 0x1000);
++			if (pmu) {
++				uint32_t v = usb_rd(pmu, A8_PMU_PHY_USB20);
++				a8_usb_wr(pmu, A8_PMU_PHY_USB20, v | 1u);
++				printf("SWEET USB: PMU PHY_CTRL_USB20 0x%08x -> 0x%08x\n", v, usb_rd(pmu, A8_PMU_PHY_USB20));
++			}
++		}
+ 	}
+ 	for (unsigned i = 0; i < sizeof(a8_usb_gate) / sizeof(a8_usb_gate[0]); i++) {
+ 		r = usb_rd(fsys, a8_usb_gate[i].off);

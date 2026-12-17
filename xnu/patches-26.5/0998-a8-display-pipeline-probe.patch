@@ -1,0 +1,64 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index ab684e3..c178888 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -405,9 +405,59 @@ sweet_fb_publish_modes(IOService *fb)
+ }
+ 
+ 
++#if defined(SWEET_JACKPOTLTE)
++/*
++ * xnu 0998: boot-arg sweetfbprobe=1 dumps the A8 display pipeline, read only, for direct scan-out (the DPU reading
++ * CoreAnimation's surface instead of the CPU copying it): DECON-F 0x14860000, the DPU common block 0x148B0000,
++ * IDMA G0 0x14851000 + its DPP 0x148B1000 (the channel the bootloader's frame is on, fb_handover). The DPU's
++ * SysMMU 0x148C0000 is NOT read (an SError: it is off). All of these are live while the panel shows a picture; the idle channels (G1, GF, VG0) are not
++ * touched, as a clock-gated block could hang the bus. Addresses from the stock exynos7885.dtsi.
++ */
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++static void
++sweet_fb_probe_block(const char *name, uint64_t pa, uint32_t bytes)
++{
++	vm_offset_t va = ml_io_map((vm_offset_t)pa, (bytes + PAGE_MASK) & ~(vm_size_t)PAGE_MASK);
++	if (va == 0) {
++		IOLog("SWEET FBPROBE: %s map failed\n", name);
++		return;
++	}
++	for (uint32_t o = 0; o < bytes; o += 32) {
++		volatile uint32_t *r = (volatile uint32_t *)(va + o);
++		uint32_t v[8];
++		bool any = false;
++		for (int i = 0; i < 8; i++) {
++			v[i] = r[i];
++			any |= v[i] != 0;
++		}
++		if (any) {
++			IOLog("SWEET FBPROBE: %s +%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", name, o, v[0], v[1], v[2], v[3],
++			    v[4], v[5], v[6], v[7]);
++		}
++	}
++}
++
++static void
++sweet_fb_probe(void)
++{
++	uint32_t on = 0;
++	if (!PE_parse_boot_argn("sweetfbprobe", &on, sizeof(on)) || !on) {
++		return;
++	}
++	sweet_fb_probe_block("DECON-F", 0x14860000ull, 0x1000);
++	sweet_fb_probe_block("DPU-COMMON", 0x148B0000ull, 0x100);
++	sweet_fb_probe_block("IDMA-G0", 0x14851000ull, 0x400);
++	sweet_fb_probe_block("DPP-G0", 0x148B1000ull, 0x400);
++	/* not SYSMMU-DPU 0x148C0000: reading it raised an SError (test7a/7b panics, 11-27): it is off while S-Boot's frame shows */
++}
++#endif
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
++#if defined(SWEET_JACKPOTLTE)
++	sweet_fb_probe();
++#endif
+ 	PE_Video video;
+ 
+ 	if (!IOService::start(provider)) {

@@ -1,0 +1,32 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -880,6 +880,14 @@
+ 			{
+ 				static unsigned rx_said;
+ 				const uint8_t *f = (const uint8_t *)frame_header;
++				/* xnu 1020: frames addressed to the phone itself (unicast) are always worth a line (first 40) */
++				static unsigned uni_said;
++				if (!(f[0] & 1) && uni_said++ < 40) {
++					printf("SWEET USB: rx UNICAST len %u type %02x%02x%s src %u.%u.%u.%u dst %u.%u.%u.%u\n", len, f[12], f[13],
++					    (f[12] == 0x08 && f[13] == 0x00) ? (f[23] == 1 ? " ICMP" : f[23] == 6 ? " TCP" : " IPv4") :
++					    (f[12] == 0x08 && f[13] == 0x06) ? " ARP" : "",
++					    f[26], f[27], f[28], f[29], f[30], f[31], f[32], f[33]);
++				}
+ 				if (rx_said++ < 40) {
+ 					if (f[12] == 0x08 && f[13] == 0x06) {
+ 						printf("SWEET USB: rx ARP op %u sender %u.%u.%u.%u target %u.%u.%u.%u\n", f[21],
+@@ -918,6 +926,14 @@
+ 		{
+ 			static unsigned tx_said;
+ 			const uint8_t *f = (const uint8_t *)(ud.dma + UD_TX);
++			/* xnu 1020: every ARP reply / ICMP / TCP the phone sends (first 40) */
++			static unsigned reply_said;
++			bool interesting = (f[12] == 0x08 && f[13] == 0x06 && f[21] == 2) ||
++			    (f[12] == 0x08 && f[13] == 0x00 && (f[23] == 1 || f[23] == 6));
++			if (interesting && reply_said++ < 40) {
++				printf("SWEET USB: tx REPLY len %zu type %02x%02x%s\n", len, f[12], f[13],
++				    f[13] == 0x06 ? " ARP reply" : f[23] == 1 ? " ICMP" : " TCP");
++			}
+ 			if (tx_said++ < 24) {
+ 				printf("SWEET USB: tx #%u len %zu dst %02x:%02x:%02x:%02x:%02x:%02x src %02x:%02x:%02x:%02x:%02x:%02x type %02x%02x%s\n",
+ 				    tx_said, len, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13],

@@ -1,0 +1,40 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -448,6 +448,36 @@
+ 	sweet_fb_probe_block("DPU-COMMON", 0x148B0000ull, 0x100);
+ 	sweet_fb_probe_block("IDMA-G0", 0x14851000ull, 0x400);
+ 	sweet_fb_probe_block("DPP-G0", 0x148B1000ull, 0x400);
++	/*
++	 * xnu 1002: the scaling channel VG0 (IDMA 0x14854000, DPP 0x148B4000), for direct display. CMU_DISPAUD
++	 * (0x14800000) gates per block, not per channel (cmucal-sfr.c): +0x203C/+0x2040 APB DPP, +0x2044/+0x2048
++	 * APB DPU_DMA, +0x2078 ACLK_DMA, +0x207C ACLK_DPP, +0x20D4 SMMU_DPU (the one that was off). A gate in manual
++	 * mode (bit 20) with its clock off (bit 21 clear) means its block is not read.
++	 */
++	{
++		vm_offset_t cmu = ml_io_map(0x14800000, 0x4000);
++		if (cmu != 0) {
++			static const uint32_t g[] = { 0x203c, 0x2040, 0x2044, 0x2048, 0x2078, 0x207c, 0x20d4 };
++			uint32_t v[7];
++			for (int i = 0; i < 7; i++) {
++				v[i] = *(volatile uint32_t *)(cmu + g[i]);
++			}
++			IOLog("SWEET FBPROBE: DISPAUD gates apb-dpp %08x %08x apb-dma %08x %08x aclk-dma %08x aclk-dpp %08x smmu %08x\n",
++			    v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
++#define GATE_OFF(x) (((x) & (1u << 20)) && !((x) & (1u << 21)))
++			if (!GATE_OFF(v[2]) && !GATE_OFF(v[3]) && !GATE_OFF(v[4])) {
++				sweet_fb_probe_block("IDMA-VG0", 0x14854000ull, 0x400);
++			} else {
++				IOLog("SWEET FBPROBE: IDMA-VG0 skipped (DPU_DMA clock off)\n");
++			}
++			if (!GATE_OFF(v[0]) && !GATE_OFF(v[1]) && !GATE_OFF(v[5])) {
++				sweet_fb_probe_block("DPP-VG0", 0x148B4000ull, 0x800);
++			} else {
++				IOLog("SWEET FBPROBE: DPP-VG0 skipped (DPP clock off)\n");
++			}
++#undef GATE_OFF
++		}
++	}
+ 	/* not SYSMMU-DPU 0x148C0000: reading it raised an SError (test7a/7b panics, 11-27): it is off while S-Boot's frame shows */
+ }
+ #endif

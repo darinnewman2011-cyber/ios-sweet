@@ -1,0 +1,358 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1304,9 +1304,344 @@
+ 	if ((n & 0xFFFFF) == 0) {
+ 		printf("SWEET EMUL: %llu lse, %llu rcpc, %llu fjcvtzs, %llu pac\n", sweet_emul_n[0], sweet_emul_n[1],
+ 		    sweet_emul_n[2], sweet_emul_n[3]);
++	}
++}
++
++extern void proc_selfname(char *buf, int size);
++/*
++ * xnu 0956: ARMv8.2 half-precision (FP16) arithmetic for the A8's ARMv8.0 cores (Cortex-A73/A53 have only the
++ * half<->single/double FCVT forms). iOS 26 QuartzCore uses scalar and vector FP16 (CA::OGL::MetalContext::warmup_shaders:
++ * fmov h9,#1.0 -> SIGILL killed backboardd in r26-gpu2; audiomxd: 0x1ee11001). Each trapped instruction is redone in
++ * single precision on the real FPU: operands widened with FCVT/FCVTL (exact), the single-precision form of the same
++ * operation, result narrowed with FCVT/FCVTN under the user's FPCR. For + - * / sqrt this is exactly the FP16 answer
++ * (24 >= 2*11+2 bits: double rounding is innocuous); fused multiply-add is single-rounded in single first (product of
++ * two halves is exact in single), then to half. The user's FP/SIMD registers are already in the thread's saved state
++ * here, so the kernel may use v0-v7/v16/v17 with interrupts off and restores nothing; FPCR is swapped in and out.
++ * Unhandled FP16 encodings are logged once each ("SWEET FP16: unhandled").
++ */
++static uint64_t sweet_fp16_n;
++
++#define F16_PRE  ".arch_extension fp\n.arch_extension simd\n ldr q0,[%[in]]\n ldr q1,[%[in],#16]\n ldr q2,[%[in],#32]\n"
++#define F16_POST "\n str q0,[%[out]]\n"
++#define F16_CLOB "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17", "memory"
++#define F16_RUN(body) __asm__ volatile (F16_PRE body F16_POST :: [in] "r"(in), [out] "r"(&out) : F16_CLOB)
++
++/* vector: v0=Vn v1=Vm v2=Vd; lanes widened to v4/v5 (n lo/hi), v6/v7 (m lo/hi), v16/v17 (d lo/hi) */
++#define F16_WIDEN " fcvtl v4.4s,v0.4h\n fcvtl2 v5.4s,v0.8h\n fcvtl v6.4s,v1.4h\n fcvtl2 v7.4s,v1.8h\n fcvtl v16.4s,v2.4h\n fcvtl2 v17.4s,v2.8h\n"
++#define F16_NARROW_F " fcvtn v0.4h,v4.4s\n fcvtn2 v0.8h,v5.4s\n"
++#define F16_NARROW_I " xtn v0.4h,v4.4s\n xtn2 v0.8h,v5.4s\n"
++#define V3F(op)  F16_RUN(F16_WIDEN " " op " v4.4s,v4.4s,v6.4s\n " op " v5.4s,v5.4s,v7.4s\n" F16_NARROW_F)
++#define V3I(op)  F16_RUN(F16_WIDEN " " op " v4.4s,v4.4s,v6.4s\n " op " v5.4s,v5.4s,v7.4s\n" F16_NARROW_I)
++#define V3ACC(op) F16_RUN(F16_WIDEN " " op " v16.4s,v4.4s,v6.4s\n " op " v17.4s,v5.4s,v7.4s\n mov v4.16b,v16.16b\n mov v5.16b,v17.16b\n" F16_NARROW_F)
++#define V3ABD()  F16_RUN(F16_WIDEN " fabd v4.4s,v4.4s,v6.4s\n fabd v5.4s,v5.4s,v7.4s\n" F16_NARROW_F)
++/* pairwise over Vn:Vm. 8h: n pairs from (v4,v5), m pairs from (v6,v7). 4h: (v4,v6) -> 2 n pairs + 2 m pairs */
++#define V3P8(op) F16_RUN(F16_WIDEN " " op " v4.4s,v4.4s,v5.4s\n " op " v5.4s,v6.4s,v7.4s\n" F16_NARROW_F)
++#define V3P4(op) F16_RUN(F16_WIDEN " " op " v4.4s,v4.4s,v6.4s\n movi v5.16b,#0\n" F16_NARROW_F)
++#define V2F(op)  F16_RUN(F16_WIDEN " " op " v4.4s,v4.4s\n " op " v5.4s,v5.4s\n" F16_NARROW_F)
++#define V2Z(op)  F16_RUN(F16_WIDEN " " op " v4.4s,v4.4s,#0.0\n " op " v5.4s,v5.4s,#0.0\n" F16_NARROW_I)
++#define V2CVS(op) F16_RUN(F16_WIDEN " " op " v4.4s,v4.4s\n " op " v5.4s,v5.4s\n sqxtn v0.4h,v4.4s\n sqxtn2 v0.8h,v5.4s\n")
++#define V2CVU(op) F16_RUN(F16_WIDEN " " op " v4.4s,v4.4s\n " op " v5.4s,v5.4s\n uqxtn v0.4h,v4.4s\n uqxtn2 v0.8h,v5.4s\n")
++
++/* scalar: h0=Hn h1=Hm h2=Ha */
++#define S2(op)   F16_RUN(" fcvt s0,h0\n fcvt s1,h1\n " op " s0,s0,s1\n fcvt h0,s0\n")
++#define S1(op)   F16_RUN(" fcvt s0,h0\n " op " s0,s0\n fcvt h0,s0\n")
++#define S3(op)   F16_RUN(" fcvt s0,h0\n fcvt s1,h1\n fcvt s2,h2\n " op " s0,s0,s1,s2\n fcvt h0,s0\n")
++
++static bool
++f16_cond(uint32_t cpsr, unsigned cond)
++{
++	bool n = cpsr >> 31 & 1, z = cpsr >> 30 & 1, c = cpsr >> 29 & 1, v = cpsr >> 28 & 1, r;
++	switch (cond >> 1) {
++	case 0: r = z; break;
++	case 1: r = c; break;
++	case 2: r = n; break;
++	case 3: r = v; break;
++	case 4: r = c && !z; break;
++	case 5: r = n == v; break;
++	case 6: r = n == v && !z; break;
++	default: r = true; break;
+ 	}
++	return (cond & 1) && cond != 15 ? !r : r;
+ }
+ 
++static uint32_t
++f16_fcmp(const uint128_t *in, bool zero)
++{
++	uint64_t nzcv;
++	if (zero) {
++		__asm__ volatile (F16_PRE " fcvt s0,h0\n fcmp s0,#0.0\n mrs %[f],nzcv\n" : [f] "=r"(nzcv) : [in] "r"(in) : F16_CLOB);
++	} else {
++		__asm__ volatile (F16_PRE " fcvt s0,h0\n fcvt s1,h1\n fcmp s0,s1\n mrs %[f],nzcv\n" : [f] "=r"(nzcv) : [in] "r"(in) : F16_CLOB);
++	}
++	return (uint32_t)nzcv & PSR64_NZCV_MASK;
++}
++
++static void
++f16_unhandled(uint32_t w)
++{
++	static uint32_t seen[32];
++	static unsigned nseen;
++	for (unsigned i = 0; i < nseen; i++) {
++		if (seen[i] == w) {
++			return;
++		}
++	}
++	if (nseen < 32) {
++		seen[nseen++] = w;
++	}
++	char name[32] = "";
++	proc_selfname(name, sizeof(name));
++	printf("SWEET FP16: unhandled 0x%08x in %s\n", w, name);
++}
++
++/* true: handled */
++static bool
++sweet_fp16(arm_saved_state_t *state, uint32_t w)
++{
++	arm_context_t *ctx = (arm_context_t *)(void *)state;
++	arm_saved_state64_t *s = saved_state64(state);
++	uint128_t *q = ctx->ns.ns_64.v.q;
++	unsigned rd = w & 31, rn = (w >> 5) & 31, rm = (w >> 16) & 31, ra = (w >> 10) & 31;
++	uint128_t in[3] __attribute__((aligned(16)));
++	uint128_t out __attribute__((aligned(16))) = 0;
++	enum { NONE, H, V8, V4, GPR, FLAGS } kind = NONE;
++	uint64_t gpr = 0;
++	uint32_t flags = 0;
++	bool ok = true;
++
++	/* which class? */
++	bool sc2   = (w & 0xFFE00C00) == 0x1EE00800 && ((w >> 12) & 15) <= 8;
++	bool sc1   = (w & 0xFFE07C00) == 0x1EE04000;
++	bool scmp  = (w & 0xFFE0FC07) == 0x1EE02000;
++	bool sccmp = (w & 0xFFE00C00) == 0x1EE00400;
++	bool scsel = (w & 0xFFE00C00) == 0x1EE00C00;
++	bool simm  = (w & 0xFFE01FE0) == 0x1EE01000;
++	bool s3    = (w & 0xFFC00000) == 0x1FC00000;
++	bool sconv = (w & 0x7FE0FC00) == 0x1EE00000;
++	bool v3    = (w & 0x9F60C400) == 0x0E400400;
++	bool v2    = (w & 0x9F7E0C00) == 0x0E780800;
++	bool vel   = (w & 0x9FC00400) == 0x0F000000 && ((w >> 12) & 15) != 0 && (((w >> 12) & 15) == 1 || ((w >> 12) & 15) == 5 || ((w >> 12) & 15) == 9);
++	bool s3s   = (w & 0xDF60C400) == 0x5E400400;
++	if (!(sc2 || sc1 || scmp || sccmp || scsel || simm || s3 || sconv || v3 || v2 || vel || s3s)) {
++		return false;
++	}
++	if (sc1 && ((w >> 15) & 63) >= 4 && ((w >> 15) & 63) <= 7) {
++		return false;   /* FCVT h->s/d exist on ARMv8.0: not ours */
++	}
++
++	in[0] = q[rn]; in[1] = q[rm]; in[2] = q[rd];
++
++	boolean_t ie = ml_set_interrupts_enabled(FALSE);
++	uint64_t kfpcr;
++	__asm__ volatile ("mrs %0, fpcr" : "=r"(kfpcr));
++	__asm__ volatile ("msr fpcr, %0" :: "r"((uint64_t)ctx->ns.ns_64.fpcr));
++
++	if (simm) {
++		unsigned i8 = (w >> 13) & 0xFF;
++		unsigned e = ((~i8 >> 6) & 1) << 4 | (((i8 >> 6) & 1) ? 3u : 0u) << 2 | ((i8 >> 4) & 3);
++		out = (uint16_t)(((i8 >> 7) & 1) << 15 | e << 10 | (i8 & 15) << 6);
++		kind = H;
++	} else if (sc2) {
++		switch ((w >> 12) & 15) {
++		case 0: S2("fmul"); break;
++		case 1: S2("fdiv"); break;
++		case 2: S2("fadd"); break;
++		case 3: S2("fsub"); break;
++		case 4: S2("fmax"); break;
++		case 5: S2("fmin"); break;
++		case 6: S2("fmaxnm"); break;
++		case 7: S2("fminnm"); break;
++		default: S2("fnmul"); break;
++		}
++		kind = H;
++	} else if (sc1) {
++		uint16_t h = (uint16_t)in[0];
++		switch ((w >> 15) & 63) {
++		case 0: out = h; break;
++		case 1: out = h & 0x7FFF; break;
++		case 2: out = h ^ 0x8000; break;
++		case 3: S1("fsqrt"); break;
++		case 8: S1("frintn"); break;
++		case 9: S1("frintp"); break;
++		case 10: S1("frintm"); break;
++		case 11: S1("frintz"); break;
++		case 12: S1("frinta"); break;
++		case 14: S1("frintx"); break;
++		case 15: S1("frinti"); break;
++		default: ok = false; break;
++		}
++		kind = H;
++	} else if (scmp) {
++		flags = f16_fcmp(in, (w >> 3) & 1);
++		kind = FLAGS;
++	} else if (sccmp) {
++		flags = f16_cond(s->cpsr, (w >> 12) & 15) ? f16_fcmp(in, false) : (w & 15) << 28;
++		kind = FLAGS;
++	} else if (scsel) {
++		out = (uint16_t)(f16_cond(s->cpsr, (w >> 12) & 15) ? in[0] : in[1]);
++		kind = H;
++	} else if (s3) {
++		switch ((w >> 21 & 1) << 1 | (w >> 15 & 1)) {
++		case 0: in[2] = q[ra]; S3("fmadd"); break;
++		case 1: in[2] = q[ra]; S3("fmsub"); break;
++		case 2: in[2] = q[ra]; S3("fnmadd"); break;
++		default: in[2] = q[ra]; S3("fnmsub"); break;
++		}
++		kind = H;
++	} else if (sconv) {
++		bool sf = w >> 31;
++		unsigned rm_op = (w >> 16) & 31;          /* rmode:opcode */
++		uint64_t x = se_reg(state, rn), r = 0;
++		uint128_t *pin = in;
++		(void)pin;
++		switch (rm_op) {
++		case 0x06: r = (uint16_t)in[0]; kind = GPR; break;                       /* FMOV Wd/Xd, Hn */
++		case 0x07: out = (uint16_t)x; kind = H; break;                           /* FMOV Hd, Wn/Xn */
++		case 0x02:                                                               /* SCVTF */
++			if (sf) {
++				__asm__ volatile (F16_PRE " scvtf d0,%[x]\n fcvt h0,d0\n" F16_POST :: [in] "r"(in), [out] "r"(&out), [x] "r"(x) : F16_CLOB);
++			} else {
++				__asm__ volatile (F16_PRE " scvtf d0,%w[x]\n fcvt h0,d0\n" F16_POST :: [in] "r"(in), [out] "r"(&out), [x] "r"(x) : F16_CLOB);
++			}
++			kind = H; break;
++		case 0x03:                                                               /* UCVTF */
++			if (sf) {
++				__asm__ volatile (F16_PRE " ucvtf d0,%[x]\n fcvt h0,d0\n" F16_POST :: [in] "r"(in), [out] "r"(&out), [x] "r"(x) : F16_CLOB);
++			} else {
++				__asm__ volatile (F16_PRE " ucvtf d0,%w[x]\n fcvt h0,d0\n" F16_POST :: [in] "r"(in), [out] "r"(&out), [x] "r"(x) : F16_CLOB);
++			}
++			kind = H; break;
++#define F16_TOINT(op) \
++	if (sf) { __asm__ volatile (F16_PRE " fcvt s0,h0\n " op " %[r],s0\n" : [r] "=r"(r) : [in] "r"(in) : F16_CLOB); } \
++	else { __asm__ volatile (F16_PRE " fcvt s0,h0\n " op " %w[r],s0\n" : [r] "=r"(r) : [in] "r"(in) : F16_CLOB); } \
++	kind = GPR; break;
++		case 0x00: F16_TOINT("fcvtns")
++		case 0x01: F16_TOINT("fcvtnu")
++		case 0x04: F16_TOINT("fcvtas")
++		case 0x05: F16_TOINT("fcvtau")
++		case 0x08: F16_TOINT("fcvtps")
++		case 0x09: F16_TOINT("fcvtpu")
++		case 0x10: F16_TOINT("fcvtms")
++		case 0x11: F16_TOINT("fcvtmu")
++		case 0x18: F16_TOINT("fcvtzs")
++		case 0x19: F16_TOINT("fcvtzu")
++#undef F16_TOINT
++		default: ok = false; break;
++		}
++		gpr = sf ? r : (uint32_t)r;
++	} else if (v3 || vel || s3s) {
++		bool qf = (w >> 30) & 1, u = (w >> 29) & 1, a = (w >> 23) & 1;
++		unsigned op = (w >> 11) & 7, sel;
++		if (vel) {
++			/* by element: Vm is v0-v15 (M is index bit), index H:L:M */
++			unsigned idx = ((w >> 11) & 1) << 2 | ((w >> 21) & 1) << 1 | ((w >> 20) & 1);
++			uint16_t e = (uint16_t)(q[(w >> 16) & 15] >> (16 * idx));
++			uint128_t dup = 0;
++			for (int i = 0; i < 8; i++) {
++				dup |= (uint128_t)e << (16 * i);
++			}
++			in[1] = dup;
++			switch ((w >> 12) & 15) {
++			case 1: sel = 0x01; break;                     /* FMLA */
++			case 5: sel = 0x09; break;                     /* FMLS */
++			default: sel = u ? 0x03 : 0x13; break;         /* FMULX : FMUL */
++			}
++			u = sel >> 4; a = (sel >> 3) & 1; op = sel & 7;
++		}
++		if (s3s) {
++			qf = false;
++		}
++		bool pair = false;
++		switch (u << 4 | a << 3 | op) {
++		case 0x00: V3F("fmaxnm"); break;
++		case 0x01: V3ACC("fmla"); break;
++		case 0x02: V3F("fadd"); break;
++		case 0x03: V3F("fmulx"); break;
++		case 0x04: V3I("fcmeq"); break;
++		case 0x06: V3F("fmax"); break;
++		case 0x07: V3F("frecps"); break;
++		case 0x08: V3F("fminnm"); break;
++		case 0x09: V3ACC("fmls"); break;
++		case 0x0A: V3F("fsub"); break;
++		case 0x0E: V3F("fmin"); break;
++		case 0x0F: V3F("frsqrts"); break;
++		case 0x10: pair = true; if (qf) { V3P8("fmaxnmp"); } else { V3P4("fmaxnmp"); } break;
++		case 0x12: pair = true; if (qf) { V3P8("faddp"); } else { V3P4("faddp"); } break;
++		case 0x13: V3F("fmul"); break;
++		case 0x14: V3I("fcmge"); break;
++		case 0x15: V3I("facge"); break;
++		case 0x16: pair = true; if (qf) { V3P8("fmaxp"); } else { V3P4("fmaxp"); } break;
++		case 0x17: V3F("fdiv"); break;
++		case 0x18: pair = true; if (qf) { V3P8("fminnmp"); } else { V3P4("fminnmp"); } break;
++		case 0x1A: V3ABD(); break;
++		case 0x1C: V3I("fcmgt"); break;
++		case 0x1D: V3I("facgt"); break;
++		case 0x1E: pair = true; if (qf) { V3P8("fminp"); } else { V3P4("fminp"); } break;
++		default: ok = false; break;
++		}
++		(void)pair;
++		if (vel && ((w >> 12) & 15) == 9 && !((w >> 29) & 1)) {
++			/* FMUL by element is u=0 here; table above maps it through 0x13 */
++		}
++		kind = s3s ? H : (qf ? V8 : V4);
++	} else if (v2) {
++		bool qf = (w >> 30) & 1, u = (w >> 29) & 1, a = (w >> 23) & 1;
++		unsigned op = (w >> 12) & 31;
++		switch (u << 6 | a << 5 | op) {
++		case 0x18: V2F("frintn"); break;
++		case 0x19: V2F("frintm"); break;
++		case 0x1A: V2CVS("fcvtns"); break;
++		case 0x1B: V2CVS("fcvtms"); break;
++		case 0x1C: V2CVS("fcvtas"); break;
++		case 0x2C: V2Z("fcmgt"); break;
++		case 0x2D: V2Z("fcmeq"); break;
++		case 0x2E: V2Z("fcmlt"); break;
++		case 0x2F: out = in[0] & (((uint128_t)0x7FFF7FFF7FFF7FFFull << 64) | 0x7FFF7FFF7FFF7FFFull); break;
++		case 0x38: V2F("frintp"); break;
++		case 0x39: V2F("frintz"); break;
++		case 0x3A: V2CVS("fcvtps"); break;
++		case 0x3B: V2CVS("fcvtzs"); break;
++		case 0x3D: V2F("frecpe"); break;
++		case 0x58: V2F("frinta"); break;
++		case 0x59: V2F("frintx"); break;
++		case 0x5A: V2CVU("fcvtnu"); break;
++		case 0x5B: V2CVU("fcvtmu"); break;
++		case 0x5C: V2CVU("fcvtau"); break;
++		case 0x6C: V2Z("fcmge"); break;
++		case 0x6D: V2Z("fcmle"); break;
++		case 0x6F: out = in[0] ^ (((uint128_t)0x8000800080008000ull << 64) | 0x8000800080008000ull); break;
++		case 0x79: V2F("frinti"); break;
++		case 0x7A: V2CVU("fcvtpu"); break;
++		case 0x7B: V2CVU("fcvtzu"); break;
++		case 0x7D: V2F("frsqrte"); break;
++		case 0x7F: V2F("fsqrt"); break;
++		default: ok = false; break;
++		}
++		kind = qf ? V8 : V4;
++	}
++
++	__asm__ volatile ("msr fpcr, %0" :: "r"(kfpcr));
++	ml_set_interrupts_enabled(ie);
++
++	if (!ok || kind == NONE) {
++		f16_unhandled(w);
++		return false;
++	}
++	switch (kind) {
++	case H:  q[rd] = (uint16_t)out; break;
++	case V8: q[rd] = out; break;
++	case V4: q[rd] = (uint64_t)out; break;
++	case GPR: se_set(state, rd, gpr); break;
++	case FLAGS: s->cpsr = (s->cpsr & ~PSR64_NZCV_MASK) | flags; break;
++	default: break;
++	}
++	s->pc += 4;
++	if ((__atomic_add_fetch(&sweet_fp16_n, 1, __ATOMIC_RELAXED) & 0xFFFF) == 1) {
++		printf("SWEET FP16: %llu half-precision instructions emulated\n", sweet_fp16_n);
++	}
++	return true;
++}
++
+ /* true: handled (state updated, pc advanced or redirected) */
+ static bool
+ sweet_emulate(arm_saved_state_t *state, uint32_t w)
+@@ -1513,6 +1848,10 @@
+ 		s->cpsr = (s->cpsr & ~0xF0000000u) | (exact ? 0x40000000u : 0);    /* Z = exact, N = C = V = 0 */
+ 		s->pc = pc + 4; se_count(2); return true;
+ 	}
++	/* ---- FP16 (xnu 0956) */
++	if (sweet_fp16(state, w)) {
++		return true;
++	}
+ 	return false;
+ }
+ #endif /* SWEET_JACKPOTLTE */

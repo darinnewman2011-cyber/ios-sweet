@@ -1,0 +1,17 @@
+--- a/bsd/dev/sweet_a8wlbt.c
++++ b/bsd/dev/sweet_a8wlbt.c
+@@ -1445,6 +1445,14 @@
+ 	p.unit = 2;
+ 	p.family = IFNET_FAMILY_ETHERNET;
+ 	p.type = IFT_ETHER;
++	/*
++	 * xnu 1024 (iOS 26): Wi-Fi subfamily, so the functional type is Wi-Fi infrastructure. iOS 26's IO80211
++	 * _getIfListCopy counted en2 out ("13 interfaces, count 0": "a valid network interface, but was not a valid 80211
++	 * interface") although SIOCGIFMEDIA says IEEE 802.11 (enough for iOS 16).
++	 */
++	if (a80211_on) {
++		p.subfamily = IFNET_SUBFAMILY_WIFI;
++	}
+ 	p.output = en_output;
+ 	p.demux = ether_demux;
+ 	p.add_proto = ether_add_proto;

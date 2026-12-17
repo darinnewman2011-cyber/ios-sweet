@@ -1,0 +1,30 @@
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -27,6 +27,7 @@
+ /* Initialized data must remain writable until disable, including panics. */
+ static unsigned int early_row, early_col;
+ static unsigned int early_started, early_disabled, early_panicking;
++extern int sweet_console_muted;     /* osfmk/console/serial_console.c: set once iOS has the display (0976) */
+ 
+ #if defined(SWEET_DECON_PA)
+ /* Command-mode panel: VA=PA DECON registers until sweet_early_relocate(). */
+@@ -110,7 +111,7 @@
+ void
+ sweet_early_mark(unsigned int stage, const char *label)
+ {
+-	if (early_disabled || stage > 39) {
++	if (early_disabled || stage > 39 || sweet_console_muted) {
+ 		return;
+ 	}
+ 	uint32_t color = 0xff00ff00u | ((stage & 7u) * 32u << 16);
+@@ -134,7 +135,8 @@
+ void
+ sweet_early_note(const char *s)
+ {
+-	if (early_disabled) {
++	/* xnu26 0976: not once iOS presents (the heartbeat line was drawn over SpringBoard / Siri) */
++	if (early_disabled || sweet_console_muted) {
+ 		return;
+ 	}
+ 	sweet_early_string("SWEET ");

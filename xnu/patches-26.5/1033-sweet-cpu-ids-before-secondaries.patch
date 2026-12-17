@@ -1,0 +1,20 @@
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1632,6 +1632,17 @@
+ 			this_cpu_datap = cpu_data_alloc(false);
+ 			cpu_data_init(this_cpu_datap);
+ 		}
++#if defined(SWEET)
++		/*
++		 * xnu 1033: reset_vector takes the FIRST CPU whose cpu_phys_id equals the starting core's MPIDR. Until a CPU
++		 * registers, its cpu_phys_id is 0 -- and 0x0 is a real core here (logical CPU 6). Started before CPUs 1-5 had
++		 * registered, core 6 took CPU 1's data, found no reset handler and hung. The topology already has every id, so
++		 * set them all before any secondary starts, and clean them to PoC (the core reads them with its caches off).
++		 */
++		this_cpu_datap->cpu_phys_id = topology_info.cpus[cpu_id].phys_id;
++		CleanPoC_DcacheRegion_Force((vm_offset_t)this_cpu_datap, sizeof(cpu_data_t));
++		__builtin_arm_dsb(DSB_SY);
++#endif /* SWEET */
+ 		this_cpu_datap->cpu_number = (unsigned short)cpu_id;
+ 		if (is_boot_cpu) {
+ 			/* cpu_data_register()'ed by arm_init(). */

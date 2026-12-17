@@ -1,0 +1,15 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -880,7 +880,11 @@
+ 			{
+ 				static unsigned rx_said;
+ 				const uint8_t *f = (const uint8_t *)frame_header;
+-				if (rx_said++ < 24) {
++				if (rx_said++ < 40) {
++					if (f[12] == 0x08 && f[13] == 0x06) {
++						printf("SWEET USB: rx ARP op %u sender %u.%u.%u.%u target %u.%u.%u.%u\n", f[21],
++						    f[28], f[29], f[30], f[31], f[38], f[39], f[40], f[41]);
++					}
+ 					printf("SWEET USB: rx #%u len %u dst %02x:%02x:%02x:%02x:%02x:%02x type %02x%02x%s\n", rx_said, len,
+ 					    f[0], f[1], f[2], f[3], f[4], f[5], f[12], f[13],
+ 					    (f[12] == 0x08 && f[13] == 0x06) ? (f[21] == 1 ? " ARP request" : " ARP reply") :

@@ -1,0 +1,55 @@
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -350,6 +350,36 @@
+ 	return 0;
+ }
+ 
++/*
++ * xnu 1032: is this process one of iOS's own app extensions? PlugInKit's -[PKService checkEnvironment:] raises an
++ * exception, and so the extension aborts, when sandbox_container_path_for_pid(getpid()) fails or gives an empty path.
++ * Nothing records a container for some of them (the four speech synthesizers: SiriAUSP, MauiAUSP, MacinTalkAUSP and
++ * KonaSynthesizer), and whatever wants them starts them again: 165 crashes in the first 210 s of iOS 26.
++ */
++static bool
++sweet_is_system_appex(pid_t pid)
++{
++	char path[512];
++	int len = sizeof(path);
++	bool yes = false;
++	proc_t p = proc_find(pid);
++
++	if (p == PROC_NULL) {
++		return false;
++	}
++	vnode_t vp = proc_getexecutablevnode(p);
++	proc_rele(p);
++	if (vp == NULLVP) {
++		return false;
++	}
++	if (vn_getpath(vp, path, &len) == 0) {
++		path[sizeof(path) - 1] = 0;
++		yes = strncmp(path, "/System/Library/", 16) == 0 && strnstr(path, ".appex/", sizeof(path)) != NULL;
++	}
++	vnode_put(vp);
++	return yes;
++}
++
+ static int
+ sweet_ctr_get(user_addr_t arg)
+ {
+@@ -370,6 +400,15 @@
+ 		}
+ 	}
+ 	lck_mtx_unlock(&sweet_ctr_lock);
++	if (path[0] == 0 && pid == proc_selfpid() && sweet_is_system_appex(pid)) {
++		/* the home folder it has anyway: it only has to be a path */
++		static int sweet_ctr_appex_n;
++
++		strlcpy(path, "/private/var/mobile", sizeof(path));
++		if (sweet_ctr_appex_n++ < 20) {
++			sweet_logf("SWEET SBX: no container recorded for system extension pid %d, using its home\n", pid);
++		}
++	}
+ 	if (path[0] == 0) {
+ 		{ static int sweet_ctr_none_n; if (sweet_ctr_none_n++ < 30) { sweet_logf("SWEET SBX: container path asked for pid %d: none recorded\n", pid); } }   /* daemons with no container ask often: first 30 only */
+ 		return ENOENT;

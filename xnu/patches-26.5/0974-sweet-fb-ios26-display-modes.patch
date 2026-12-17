@@ -1,0 +1,168 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -80,6 +80,7 @@
+ 	kSweetFBGetDisplaySize          = 8,
+ 	kSweetFBRequestPowerChange      = 12,
+ 	kSweetFBGetDigitalOutState      = 25,
++	kSweetFBGetBlock                = 79,
+ 	kSweetFBIsMainDisplay           = 18,
+ 	kSweetFBGetDotPitch             = 28,
+ 	kSweetFBNotifications           = 72,
+@@ -299,9 +300,111 @@
+ 		IOLog("SWEET BL: AppleARMBacklight stand-in published (backlight-control, IODisplayParameters, calibration)\n");
+ 	}
+ 	bl->release();
++}
++
++/*
++ * xnu 0974: iOS 26 CoreAnimation reads the display's modes from the AppleCLCD registry (TimingElements,
++ * PreferredTimingElements, ColorElements -- CA::WindowServer::IOMFBDisplay::update_digital_modes) and the current one
++ * from IOMobileFramebufferGetDigitalOutMode (GetBlock, selector 79, type 0x40: color id at byte 4, timing id at 8).
++ * With neither, it logged "Display 1 current mode (16383 x 16383), preferred mode (0 x 0)". One mode is described:
++ * the size CoreAnimation already renders at for this identity (iPhone XS, 1125x2436), 60 Hz, 8-bit RGB; the
++ * framebuffer scales it onto the panel as before.
++ */
++#define SWEET_FB_MODE_W 1125
++#define SWEET_FB_MODE_H 2436
++
++static OSDictionary *
++sweet_fb_dict_num(const char *key, uint64_t v, unsigned bits)
++{
++	OSDictionary *d = OSDictionary::withCapacity(1);
++	OSNumber *n = OSNumber::withNumber(v, bits);
++	if (d != NULL && n != NULL) {
++		d->setObject(key, n);
++	}
++	OSSafeReleaseNULL(n);
++	return d;
+ }
+ 
++static void
++sweet_fb_set_num(OSDictionary *d, const char *key, uint64_t v)
++{
++	OSNumber *n = OSNumber::withNumber(v, 32);
++	if (n != NULL) {
++		d->setObject(key, n);
++		n->release();
++	}
++}
+ 
++static OSDictionary *
++sweet_fb_timing_element(void)
++{
++	OSDictionary *t = OSDictionary::withCapacity(12);
++	if (t == NULL) {
++		return NULL;
++	}
++	sweet_fb_set_num(t, "ID", 1);
++	t->setObject("IsVirtual", kOSBooleanFalse);
++	OSDictionary *h = sweet_fb_dict_num("Active", SWEET_FB_MODE_W, 32);
++	OSDictionary *v = sweet_fb_dict_num("Active", SWEET_FB_MODE_H, 32);
++	if (h != NULL) {
++		t->setObject("HorizontalAttributes", h);
++		h->release();
++	}
++	if (v != NULL) {
++		t->setObject("VerticalAttributes", v);
++		v->release();
++	}
++	sweet_fb_set_num(t, "Score", 100);
++	sweet_fb_set_num(t, "SyncRate", 60 << 16);           /* 16.16 Hz */
++	sweet_fb_set_num(t, "PreciseSyncRate", 60 << 16);
++	sweet_fb_set_num(t, "PixelRepetition", 0);
++	t->setObject("IsOverscanned", kOSBooleanFalse);
++	OSArray *cm = OSArray::withCapacity(1);
++	OSDictionary *c = OSDictionary::withCapacity(2);
++	if (cm != NULL && c != NULL) {
++		sweet_fb_set_num(c, "ID", 1);
++		sweet_fb_set_num(c, "Score", 100);
++		cm->setObject(c);
++		t->setObject("ColorModes", cm);
++	}
++	OSSafeReleaseNULL(c);
++	OSSafeReleaseNULL(cm);
++	return t;
++}
++
++static void
++sweet_fb_publish_modes(IOService *fb)
++{
++	OSArray *timings = OSArray::withCapacity(1), *preferred = OSArray::withCapacity(1), *colors = OSArray::withCapacity(1);
++	OSDictionary *t = sweet_fb_timing_element(), *tp = sweet_fb_timing_element(), *c = OSDictionary::withCapacity(8);
++	if (timings == NULL || preferred == NULL || colors == NULL || t == NULL || tp == NULL || c == NULL) {
++		IOLog("SWEET FB: display modes not published (no memory)\n");
++	} else {
++		timings->setObject(t);
++		preferred->setObject(tp);
++		sweet_fb_set_num(c, "ID", 1);
++		sweet_fb_set_num(c, "PixelEncoding", 0);     /* RGB */
++		sweet_fb_set_num(c, "Colorimetry", 0);
++		sweet_fb_set_num(c, "EOTF", 0);              /* SDR */
++		sweet_fb_set_num(c, "Depth", 8);
++		sweet_fb_set_num(c, "DynamicRange", 0);
++		sweet_fb_set_num(c, "Score", 100);
++		c->setObject("IsVirtual", kOSBooleanFalse);
++		colors->setObject(c);
++		fb->setProperty("TimingElements", timings);
++		fb->setProperty("PreferredTimingElements", preferred);
++		fb->setProperty("ColorElements", colors);
++		IOLog("SWEET FB: display mode published: %ux%u @ 60 Hz, 8-bit RGB (xnu 0974)\n", SWEET_FB_MODE_W, SWEET_FB_MODE_H);
++	}
++	OSSafeReleaseNULL(t);
++	OSSafeReleaseNULL(tp);
++	OSSafeReleaseNULL(c);
++	OSSafeReleaseNULL(timings);
++	OSSafeReleaseNULL(preferred);
++	OSSafeReleaseNULL(colors);
++}
++
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -381,6 +484,7 @@
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
++	sweet_fb_publish_modes(this);
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	/* for libredwood-gl (G8): it scales CoreAnimation's picture into the panel's surface with the GPU */
+@@ -751,6 +855,7 @@
+ 	IOReturn ret = kIOReturnSuccess;
+ 	uint64_t out[2] = { 0, 0 };
+ 	uint32_t outCount = 0;
++	bool structFilled = false;   /* xnu 0974: a structure answer written in the switch is kept */
+ 
+ 	switch (selector) {
+ 	case kSweetFBGetLayerDefaultSurface:
+@@ -818,6 +923,20 @@
+ 		out[0] = 1;
+ 		outCount = 1;
+ 		break;
++	case kSweetFBGetBlock:
++		/* xnu 0974: block 0x40 = the current digital-out mode, 0x2c bytes: color element id at byte 4, timing
++		 * element id at byte 8 (IOMobileFramebufferGetDigitalOutMode) -- both 1, the one mode published */
++		if (args->scalarInputCount >= 1 && args->scalarInput[0] == 0x40 && args->structureOutput != NULL &&
++		    args->structureOutputSize >= 12) {
++			uint8_t *o = (uint8_t *)args->structureOutput;
++			bzero(o, args->structureOutputSize);
++			uint32_t one = 1;
++			memcpy(o + 4, &one, 4);
++			memcpy(o + 8, &one, 4);
++			structFilled = true;
++			break;
++		}
++		break;
+ 	case kSweetFBGetDigitalOutState:
+ 		/* xnu 0970: iOS 26 QuartzCore CA::IOMobileFramebuffer::get_hotplug_state() reads this (kern_GetDigitalOutState,
+ 		 * one scalar out) and CA::WindowServer::IOMFBDisplay::update_framebuffer_locked() logs "Display %u
+@@ -865,7 +984,7 @@
+ 	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+ 		args->scalarOutput[i] = i < outCount ? out[i] : 0;
+ 	}
+-	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
++	if (!structFilled && args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
+ 		bzero(args->structureOutput, args->structureOutputSize);
+ 	}
+ 	if (selector >= 64 || !(sweet_fb_logged & (1ULL << selector))) {

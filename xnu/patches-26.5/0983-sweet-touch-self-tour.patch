@@ -1,0 +1,95 @@
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -368,6 +368,7 @@
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void touch(int finger, bool down, int x, int y);
+ 	static void touchTestFired(OSObject *owner, IOTimerEventSource *sender);
++	static void tourFired(OSObject *owner, IOTimerEventSource *sender);
+ protected:
+ 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Digitizer; }
+ 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Dig_TouchScreen; }
+@@ -382,7 +383,35 @@
+ 	IOFixed fY[SWEET_TOUCH_FINGERS];
+ 	IOTimerEventSource *fTouchTest;         /* xnu26 0978: sweettouchtest=N */
+ 	uint32_t fTouchTestSecs, fTouchTestStep, fTouchTestCount;
++	IOTimerEventSource *fTour;               /* xnu26 0983: sweettour=N */
++	uint32_t fTourSecs, fTourGesture, fTourStep, fTourLoops;
+ };
++
++/*
++ * xnu26 0983: boot-arg sweettour=N -- N seconds after start, iOS is toured by itself, over and over: unlock, Notification
++ * Center, Control Center, home pages, the widget page, Spotlight, an app. Every screen's shaders get compiled (and kept by
++ * the AIR -> NIR and Mesa caches) while nobody is at the phone. Panel pixels (1080 x SWEET_TOUCH_PANEL_H); a gesture is a
++ * straight drag of `steps` moves 16 ms apart (0 = a tap), then `pause` ms before the next.
++ */
++static const struct sweet_tour_gesture {
++	int16_t x0, y0, x1, y1;
++	uint16_t steps, pause;
++	const char *what;
++} sweet_tour[] = {
++	{ 540, SWEET_TOUCH_PANEL_H - 40, 540, 900, 12, 12000, "unlock / home" },
++	{ 200, 15, 200, 1500, 12, 10000, "notification center" },
++	{ 540, SWEET_TOUCH_PANEL_H - 40, 540, 900, 12, 8000, "close it" },
++	{ 950, 15, 950, 1300, 12, 10000, "control center" },
++	{ 540, SWEET_TOUCH_PANEL_H - 40, 540, 900, 12, 8000, "close it" },
++	{ 900, 1100, 150, 1100, 10, 8000, "next home page" },
++	{ 150, 1100, 900, 1100, 10, 8000, "previous home page" },
++	{ 150, 1100, 950, 1100, 10, 10000, "widget page" },
++	{ 950, 1100, 150, 1100, 10, 8000, "back home" },
++	{ 540, 900, 540, 1500, 10, 10000, "spotlight" },
++	{ 540, SWEET_TOUCH_PANEL_H - 40, 540, 900, 12, 8000, "close it" },
++	{ 150, 380, 150, 380, 0, 15000, "tap the first icon" },
++	{ 540, SWEET_TOUCH_PANEL_H - 40, 540, 900, 12, 15000, "home" },
++};
+ OSDefineMetaClassAndStructors(SweetHIDTouch, IOHIDEventService);
+ 
+ static SweetHIDButtons *gSweetButtons;
+@@ -479,11 +508,46 @@
+ 			fTouchTest->setTimeoutMS(fTouchTestSecs * 1000);
+ 		}
+ 	}
+-	IOLog("SWEET HID: touch registered (swipe test after %u s)\n", fTouchTestSecs);
++	if (PE_parse_boot_argn("sweettour", &fTourSecs, sizeof(fTourSecs)) && fTourSecs) {
++		fTour = IOTimerEventSource::timerEventSource(this, &SweetHIDTouch::tourFired);
++		if (fTour && _hidWorkLoop->addEventSource(fTour) == kIOReturnSuccess) {
++			fTour->setTimeoutMS(fTourSecs * 1000);
++		}
++	}
++	IOLog("SWEET HID: touch registered (swipe test after %u s, tour after %u s)\n", fTouchTestSecs, fTourSecs);
+ 	return true;
+ }
+ 
+ void
++SweetHIDTouch::tourFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	SweetHIDTouch *self = (SweetHIDTouch *)owner;
++	const unsigned count = sizeof(sweet_tour) / sizeof(sweet_tour[0]);
++	const struct sweet_tour_gesture *g = &sweet_tour[self->fTourGesture % count];
++	unsigned steps = g->steps;
++	unsigned k = self->fTourStep;
++
++	if (k == 0) {
++		IOLog("SWEET HID: tour %u.%u %s\n", self->fTourLoops + 1, self->fTourGesture % count + 1, g->what);
++		self->touch(0, true, g->x0, g->y0);
++	} else if (k <= steps) {
++		int x = g->x0 + (int)((int64_t)(g->x1 - g->x0) * k / steps);
++		int y = g->y0 + (int)((int64_t)(g->y1 - g->y0) * k / steps);
++		self->touch(0, true, x, y);
++	} else {
++		self->touch(0, false, g->x1, g->y1);
++		self->fTourStep = 0;
++		if (++self->fTourGesture % count == 0) {
++			self->fTourLoops++;
++		}
++		sender->setTimeoutMS(g->pause);
++		return;
++	}
++	self->fTourStep++;
++	sender->setTimeoutMS(steps ? 16 : 80);   /* a tap is held 80 ms */
++}
++
++void
+ SweetHIDTouch::touchTestFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	SweetHIDTouch *self = (SweetHIDTouch *)owner;

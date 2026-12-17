@@ -1,0 +1,19 @@
+--- a/iokit/Kernel/arm/SweetA8WiFi.cpp
++++ b/iokit/Kernel/arm/SweetA8WiFi.cpp
+@@ -214,9 +214,14 @@
+ 	 * Selector 5 (Apple80211EventMonitoringInitIOUC): "use the IOUC event pipe?" (mapped ring + async method).
+ 	 * Not implemented: answer no, so IO80211 reads events from its kernel event socket (xnu 0166/0172).
+ 	 */
+-	if (selector == 5) {
++	/*
++	 * xnu 1025, iOS 26: selector 7 = IO80211's "isDKSupported" query in Apple80211BindToInterfaceWithService (right
++	 * after the DRIVER_VERSION sanity test). Unsupported made it fall back to the socket-ioctl path and fail the bind
++	 * ("isDKSupported query failed with 0xe00002c7", wifi3b log); answer no (not a DriverKit driver), like selector 5.
++	 */
++	if (selector == 5 || selector == 7) {
+ 		uint8_t no = 0;
+-		sweet_a80211_note("eventpipe", out_cap, 0);
++		sweet_a80211_note(selector == 7 ? "isdk" : "eventpipe", out_cap, 0);
+ 		if (args->structureOutputDescriptor != NULL) {
+ 			IOMemoryDescriptor *md = args->structureOutputDescriptor;
+ 			if (md->prepare(kIODirectionIn) != kIOReturnSuccess) {

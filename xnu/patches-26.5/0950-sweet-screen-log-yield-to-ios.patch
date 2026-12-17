@@ -1,0 +1,30 @@
+From b1483c0083f3e005c959b4505190d97428092b8e Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 13:46:16 -0600
+Subject: [PATCH] 0950 screen log stops when iOS presents
+ (sweet_console_muted), panics still draw
+
+---
+ bsd/dev/sweet_ufs.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 87a0b1f..dd5aff2 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -2401,7 +2401,11 @@ sweet_log_append(const char *c, int size)
+ 				screen = 1;
+ 			}
+ 		}
+-		if (screen && os_atomic_cmpxchg(&drawing, 0, 1, acquire)) {
++		/* xnu 0950: like iOS 16, stop drawing once iOS presents its own frames (sweetfb_noconsole swaps set
++		 * sweet_console_muted); a panic draws again. The text always stays in the log. */
++		extern int sweet_console_muted;
++		extern boolean_t panic_active(void);
++		if (screen && (!sweet_console_muted || panic_active()) && os_atomic_cmpxchg(&drawing, 0, 1, acquire)) {
+ 			for (int i = 0; i < size; i++) {
+ 				sweet_early_putc(c[i]);
+ 			}
+-- 
+2.50.1 (Apple Git-155)
+

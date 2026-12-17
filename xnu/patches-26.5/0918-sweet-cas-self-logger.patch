@@ -1,0 +1,42 @@
+From ff1f3e4fbf101b44a170301641db8d7cb4b6ff6d Mon Sep 17 00:00:00 2001
+From: Darin <darin@Darins-MacBook-Pro.local>
+Date: Wed, 25 Nov 2026 02:41:58 -0600
+Subject: [PATCH] 0918 log CAS finding own value + brk thread info
+
+---
+ osfmk/arm64/sleh.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index e209020..c01233a 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1390,6 +1390,17 @@ sweet_emulate(arm_saved_state_t *state, uint32_t w)
+ 				break;
+ 			}
+ 		}
++#if defined(SWEET)
++		if (old != cmp && nv != 0 && (old | 1) == (nv | 1)) {
++			static int sweet_cas_self_n;
++			if (sweet_cas_self_n++ < 16) {
++				extern void sweet_logf(const char *fmt, ...);
++				thread_t th = current_thread();
++				sweet_logf("SWEET CAS SELF: pc 0x%llx addr 0x%llx old 0x%llx cmp 0x%llx new 0x%llx tid %llu threads %d\n",
++				    pc, a, old, cmp, nv, thread_tid(th), get_threadtask(th)->thread_count);
++			}
++		}
++#endif
+ 		se_set(state, rs, old); s->pc = pc + 4; se_count(0); return true;
+ 	}
+ 	/* ---- LSE: CASP (register pairs; 32-bit pairs are one 64-bit exclusive) */
+@@ -1901,6 +1912,7 @@ handle_user_breakpoint(arm_saved_state_t *state, uint64_t esr __unused)
+ 		uint64_t pc = get_saved_state_pc(state);
+ 		proc_selfname(name, sizeof(name));
+ 		if (pc >= sizeof(insn)) (void)copyin((user_addr_t)(pc - sizeof(insn)), insn, sizeof(insn));
++		sweet_logf("SWEET USER BRK: tid %llu threads %d\n", thread_tid(current_thread()), current_task()->thread_count);
+ 		sweet_logf("SWEET USER BRK: %s[%d] imm 0x%x pc 0x%llx lr 0x%llx x16 0x%llx x17 0x%llx x0 0x%llx insn %08x %08x %08x [%08x]\n",
+ 		    name, proc_selfpid(), (unsigned)ISS_BRK_COMMENT(esr), pc, get_saved_state_lr(state),
+ 		    get_saved_state_reg(state, 16), get_saved_state_reg(state, 17), get_saved_state_reg(state, 0),
+-- 
+2.50.1 (Apple Git-155)
+

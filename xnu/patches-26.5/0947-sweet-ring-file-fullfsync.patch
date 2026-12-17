@@ -1,0 +1,32 @@
+From 6060fed2e8ea789827aae06cc18208794464ad30 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 13:21:04 -0600
+Subject: [PATCH] 0947 ring/screenshot files: F_FULLFSYNC after writing
+
+---
+ bsd/dev/sweet_sample.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index 5ea9566..13a6dc6 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -114,6 +114,7 @@ sweet_screenshot(int n)
+ 			    IO_NOCACHE | IO_UNIT, vfs_context_ucred(ctx), NULL, vfs_context_proc(ctx));
+ 		}
+ 		(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
++		(void)VNOP_IOCTL(vp, F_FULLFSYNC, (caddr_t)NULL, 0, ctx);   /* xnu 0947: flush the HFS journal too */
+ 		vnode_close(vp, FWRITE, ctx);
+ 	}
+ 	kfree_data(row, ow * 4);
+@@ -146,6 +147,7 @@ sweet_ring_to_file(void)
+ 			foff += n;
+ 		}
+ 		(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
++		(void)VNOP_IOCTL(vp, F_FULLFSYNC, (caddr_t)NULL, 0, ctx);   /* xnu 0947: flush the HFS journal too */
+ 		vnode_close(vp, FWRITE, ctx);
+ 	}
+ 	kfree_data(buf, 16384);
+-- 
+2.50.1 (Apple Git-155)
+

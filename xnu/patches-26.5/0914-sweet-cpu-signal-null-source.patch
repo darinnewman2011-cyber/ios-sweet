@@ -1,0 +1,37 @@
+From 64b8b5a94da67e5694d8e604a12dd62f0ee4e579 Mon Sep 17 00:00:00 2001
+From: Darin <darin@Darins-MacBook-Pro.local>
+Date: Tue, 24 Nov 2026 21:46:02 -0600
+Subject: [PATCH] 0914 sweet PE_cpu_signal NULL source
+
+---
+ iokit/Kernel/IOCPU.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/iokit/Kernel/IOCPU.cpp b/iokit/Kernel/IOCPU.cpp
+index 278be13..2f81eda 100644
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -121,6 +121,20 @@ PE_cpu_signal(cpu_id_t source, cpu_id_t target)
+ 	IOCPU *sourceCPU = (IOCPU *)source;
+ 	IOCPU *targetCPU = (IOCPU *)target;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/* Single-CPU bring-up: a cpu_data without a registered IOCPU signals through the target driver. */
++	if (sourceCPU == NULL) {
++		static bool warned;
++		if (!warned) {
++			warned = true;
++			kprintf("SWEET CPU: PE_cpu_signal with NULL source, using target\n");
++		}
++		sourceCPU = targetCPU;
++	}
++	if (sourceCPU == NULL) {
++		return;
++	}
++#endif
+ 	sourceCPU->signalCPU(targetCPU);
+ }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

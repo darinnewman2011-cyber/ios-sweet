@@ -1,0 +1,25 @@
+From 830734fa159b1414c27488e529779a3cd50f5de6 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 08:02:54 -0600
+Subject: [PATCH] 0934 syscall errors for usermanagerd too
+
+---
+ bsd/dev/arm/systemcalls.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index c517ae2..ce32c2d 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -206,7 +206,7 @@ unix_syscall(
+ 
+ #if defined(SWEET)
+ 	if (error != 0 && error != ERESTART && error != EJUSTRETURN && proc != NULL &&
+-	    strncmp(proc->p_comm, "containermanager", 16) == 0) {
++	    (strncmp(proc->p_comm, "containermanager", 16) == 0 || strncmp(proc->p_comm, "usermanagerd", 12) == 0)) {
+ 		extern void sweet_logf(const char *fmt, ...);
+ 		static int sweet_sc_n;
+ 		if (sweet_sc_n++ < 160) {
+-- 
+2.50.1 (Apple Git-155)
+

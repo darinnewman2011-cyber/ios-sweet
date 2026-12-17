@@ -1,0 +1,98 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -416,12 +416,21 @@
+ 
+ 	nanoseconds_to_absolutetime(ns, &deadline);
+ 	deadline += mach_absolute_time();
+-	while ((ufs_rd(r) & mask) != want) {
+-		if (mach_absolute_time() > deadline) {
++	/*
++	 * xnu 1031: always the clock first, then the register. The other way round a pause between the two (a busy
++	 * CPU, an emulator) times out on a value read before the hardware was done. The PIO loops below also go round
++	 * again while words still move: the status there is read before the FIFO is filled or drained.
++	 */
++	for (;;) {
++		bool late = mach_absolute_time() > deadline;
++
++		if ((ufs_rd(r) & mask) == want) {
++			return true;
++		}
++		if (late) {
+ 			return false;
+ 		}
+ 	}
+-	return true;
+ }
+ 
+ /* One command; returns RINTSTS, or UINT32_MAX if the CIU never took it. */
+@@ -463,6 +472,8 @@
+ 	nanoseconds_to_absolutetime(MMC_DATA_NS, &deadline);
+ 	deadline += mach_absolute_time();
+ 	for (;;) {
++		bool late = mach_absolute_time() > deadline;   /* before the registers are read (xnu 1031) */
++		uint32_t moved = n;
+ 		uint32_t s = ufs_rd(MMC_STATUS), r = ufs_rd(MMC_RINTSTS);
+ 
+ 		/* FIFO count is in host-data-width entries (HCON[9:7] 2 = 64-bit) */
+@@ -480,7 +491,7 @@
+ 		if ((r & INT_DATA_OVER) && n >= 128) {
+ 			return 0;
+ 		}
+-		if (mach_absolute_time() > deadline) {
++		if (late && n == moved) {
+ 			printf("SWEET MMC: read 0x%llx timed out: rintsts 0x%x status 0x%x, %u words\n",
+ 			    lba, r, s, n);
+ 			return ETIMEDOUT;
+@@ -577,6 +588,8 @@
+ 	nanoseconds_to_absolutetime(MMC_DATA_NS, &deadline);
+ 	deadline += mach_absolute_time();
+ 	for (;;) {
++		bool late = mach_absolute_time() > deadline;   /* before the registers are read (xnu 1031) */
++		uint32_t moved = n;
+ 		uint32_t r = ufs_rd(MMC_RINTSTS);
+ 
+ 		mmc_fifo_fill(src, &n, 128);
+@@ -588,7 +601,7 @@
+ 		if ((r & INT_DATA_OVER) && n >= 128) {
+ 			break;
+ 		}
+-		if (mach_absolute_time() > deadline) {
++		if (late && n == moved) {
+ 			printf("SWEET MMC: write 0x%llx timed out: rintsts 0x%x, %u words\n", lba, r, n);
+ 			return wst_fail(ETIMEDOUT, 4, lba, r, n);
+ 		}
+@@ -860,6 +873,7 @@
+ 	nanoseconds_to_absolutetime(4 * MMC_DATA_NS, &deadline);
+ 	deadline += mach_absolute_time();
+ 	for (;;) {
++		bool late = mach_absolute_time() > deadline;   /* before the registers are read (xnu 1031) */
+ 		r = ufs_rd(MMC_RINTSTS);
+ 		ids = ufs_rd(mmc_dma64 ? MMC_IDSTS64 : MMC_IDSTS32);
+ 		/*
+@@ -883,7 +897,7 @@
+ 		if ((r & INT_DATA_OVER) && ((ids & (write ? IDS_TI : IDS_RI)) || !(last[0] & DES0_OWN))) {
+ 			break;
+ 		}
+-		if (mach_absolute_time() > deadline) {
++		if (late) {
+ 			where = 3;
+ 			goto fail;
+ 		}
+@@ -978,6 +992,8 @@
+ 	nanoseconds_to_absolutetime(4 * MMC_DATA_NS, &deadline);
+ 	deadline += mach_absolute_time();
+ 	for (;;) {
++		bool late = mach_absolute_time() > deadline;   /* before the registers are read (xnu 1031) */
++		uint32_t moved = w;
+ 		uint32_t s = ufs_rd(MMC_STATUS);
+ 		r = ufs_rd(MMC_RINTSTS);
+ 		if (write) {
+@@ -999,7 +1015,7 @@
+ 		if ((r & INT_DATA_OVER) && w >= words) {
+ 			break;
+ 		}
+-		if (mach_absolute_time() > deadline) {
++		if (late && w == moved) {
+ 			goto fail;
+ 		}
+ 	}

@@ -1,0 +1,32 @@
+--- a/bsd/dev/sweet_a8wlbt.c
++++ b/bsd/dev/sweet_a8wlbt.c
+@@ -2685,6 +2685,29 @@
+ 		static const uint8_t c2[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
+ 		static const uint8_t c5[] = { 36, 40, 44, 48, 149, 153, 157, 161, 165 };
+ 		uint16_t k = 0;
++		/*
++		 * xnu 1026, iOS 26 layout (Apple80211CopyValue type 207, 0x2720-byte buffer, read from IO80211 in the 23G90
++		 * dsc): u16 count @0xc, u16 chanspec[400] @0xe, u8 channel[400] @0x32e, flag bytes @0x4be/0x64e/0x7de/0x96e/
++		 * 0xafe, u32[400] @0x12d0, u8[400] @0x1aa0 (left 0). The iOS 16 layout below made wifid read "4098 channels".
++		 */
++		if (outcap >= 0x2720) {
++			static const uint8_t n2[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
++			static const uint8_t n5[] = { 36, 40, 44, 48, 149, 153, 157, 161, 165 };
++			a11_put32(o, 0, 1);
++			for (unsigned i = 0; i < sizeof(n2); i++, k++) {
++				uint16_t cs = (uint16_t)(0x1000 | n2[i]);
++				memcpy(o + 0xe + 2 * k, &cs, 2);
++				o[0x32e + k] = n2[i];
++			}
++			for (unsigned i = 0; i < sizeof(n5); i++, k++) {
++				uint16_t cs = (uint16_t)(0xd000 | n5[i]);
++				memcpy(o + 0xe + 2 * k, &cs, 2);
++				o[0x32e + k] = n5[i];
++			}
++			memcpy(o + 0xc, &k, 2);
++			n = 0x2720;
++			break;
++		}
+ 		if (outcap < 0x38a + 128) {
+ 			err = ENOSPC;
+ 			break;

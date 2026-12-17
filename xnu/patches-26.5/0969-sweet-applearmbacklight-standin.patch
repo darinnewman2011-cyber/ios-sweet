@@ -1,0 +1,140 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-11-26 04:31:26
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-11-26 04:31:26
+@@ -59,6 +59,7 @@
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
++#include <libkern/c++/OSCollectionIterator.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
+@@ -185,6 +186,121 @@
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ 
++/*
++ * xnu 0969: a stand-in for Apple's AppleARMBacklight. iOS 26's CoreBrightness (BLControl findBacklight) matches
++ * IOPropertyMatch {backlight-control = true}, requires the class to be AppleARMBacklight (IOObjectConformsTo),
++ * reads IODisplayParameters.brightness {min,max,value} and backlight-calibration-parameters (current-for-max-backlight,
++ * current-for-mid-backlight, hardware-max-current-limit, lMax/lMid/lMinProduct, lMax/lMid/lMinPanel,
++ * milliAmps2NitsScaleFactor; key names read out of CoreBrightness's kIODisplay* constants). Without it CoreBrightness
++ * logs "Built in display/backlight driver has not been found." and, by every sign in r26-gl8/m1/m2, backboardd keeps the
++ * display dark: ~80000 swaps an hour with layer 0 enabled and no picture. Values are an iPhone 11 LCD's (625 nits).
++ * Brightness writes are accepted and logged; the A8 panel keeps the bootloader's backlight for now.
++ */
++class AppleARMBacklight : public IOService
++{
++	OSDeclareDefaultStructors(AppleARMBacklight);
++public:
++	IOReturn setProperties(OSObject *properties) override;
++};
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++static unsigned sweet_bl_writes;
++
++IOReturn
++AppleARMBacklight::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	if (d == NULL) {
++		return kIOReturnBadArgument;
++	}
++	OSDictionary *dp = OSDynamicCast(OSDictionary, d->getObject("IODisplayParameters"));
++	if (dp != NULL) {
++		OSDictionary *cur = OSDynamicCast(OSDictionary, getProperty("IODisplayParameters"));
++		OSDictionary *merged = cur ? OSDictionary::withDictionary(cur) : OSDictionary::withCapacity(2);
++		if (merged != NULL) {
++			OSCollectionIterator *it = OSCollectionIterator::withCollection(dp);
++			OSSymbol *k;
++			while (it && (k = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL) {
++				OSObject *v = dp->getObject(k);
++				OSDictionary *vd = OSDynamicCast(OSDictionary, v);
++				OSDictionary *old = OSDynamicCast(OSDictionary, merged->getObject(k));
++				if (vd != NULL && old != NULL) {
++					OSDictionary *m2 = OSDictionary::withDictionary(old);
++					if (m2 != NULL) {
++						m2->merge(vd);
++						merged->setObject(k, m2);
++						m2->release();
++					}
++				} else if (v != NULL) {
++					merged->setObject(k, v);
++				}
++			}
++			OSSafeReleaseNULL(it);
++			setProperty("IODisplayParameters", merged);
++			merged->release();
++		}
++		if (sweet_bl_writes++ < 8) {
++			OSDictionary *b = OSDynamicCast(OSDictionary, dp->getObject("brightness"));
++			OSNumber *v = b ? OSDynamicCast(OSNumber, b->getObject("value")) : NULL;
++			IOLog("SWEET BL: brightness write %llu\n", v ? v->unsigned64BitValue() : 0ULL);
++		}
++		return kIOReturnSuccess;
++	}
++	if (sweet_bl_writes++ < 8) {
++		IOLog("SWEET BL: setProperties (%u keys) accepted\n", d->getCount());
++	}
++	return kIOReturnSuccess;
++}
++
++static void
++sweet_bl_num(OSDictionary *d, const char *k, unsigned long long v)
++{
++	OSNumber *n = OSNumber::withNumber(v, 32);
++	if (n != NULL) {
++		d->setObject(k, n);
++		n->release();
++	}
++}
++
++static void
++sweet_publish_backlight(IOService *provider)
++{
++	AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
++	if (bl == NULL || !bl->init()) {
++		OSSafeReleaseNULL(bl);
++		return;
++	}
++	OSDictionary *br = OSDictionary::withCapacity(3), *dp = OSDictionary::withCapacity(2), *cal = OSDictionary::withCapacity(10);
++	if (br && dp && cal) {
++		sweet_bl_num(br, "min", 0);
++		sweet_bl_num(br, "max", 65536);
++		sweet_bl_num(br, "value", 32768);
++		dp->setObject("brightness", br);
++		bl->setProperty("IODisplayParameters", dp);
++		sweet_bl_num(cal, "current-for-max-backlight", 20);
++		sweet_bl_num(cal, "current-for-mid-backlight", 3);
++		sweet_bl_num(cal, "hardware-max-current-limit", 25);
++		sweet_bl_num(cal, "lMaxProduct", 625);
++		sweet_bl_num(cal, "lMidProduct", 100);
++		sweet_bl_num(cal, "lMinProduct", 2);
++		sweet_bl_num(cal, "lMaxPanel", 700);
++		sweet_bl_num(cal, "lMidPanel", 110);
++		sweet_bl_num(cal, "lMinPanel", 2);
++		sweet_bl_num(cal, "milliAmps2NitsScaleFactor", 31);
++		bl->setProperty("backlight-calibration-parameters", cal);
++	}
++	OSSafeReleaseNULL(br);
++	OSSafeReleaseNULL(dp);
++	OSSafeReleaseNULL(cal);
++	bl->setProperty("backlight-control", kOSBooleanTrue);
++	if (bl->attach(provider)) {
++		bl->registerService();
++		IOLog("SWEET BL: AppleARMBacklight stand-in published (backlight-control, IODisplayParameters, calibration)\n");
++	}
++	bl->release();
++}
++
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -277,6 +393,7 @@
+ 		setProperty("SweetLogicalHeight", fLogicalH, 32);
+ 	}
+ 	registerService();
++	sweet_publish_backlight(this);
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 	if (fFit) {

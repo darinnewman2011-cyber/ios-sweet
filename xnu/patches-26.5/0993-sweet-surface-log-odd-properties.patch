@@ -1,0 +1,19 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -267,7 +267,14 @@
+ static uint32_t
+ sweet_dict_u32(OSDictionary *dict, const char *key, uint32_t def)
+ {
+-	OSNumber *n = OSDynamicCast(OSNumber, dict->getObject(key));
++	OSObject *o = dict->getObject(key);
++	OSNumber *n = OSDynamicCast(OSNumber, o);
++	/* xnu26 0993: what a property that is not an OSNumber is (iOS 26 'w30r' surfaces arrived with every number 0) */
++	static int sweet_dict_odd_logged;
++	if (o != NULL && n == NULL && sweet_dict_odd_logged < 48) {
++		sweet_dict_odd_logged++;
++		IOLog("SWEET SURF: property %s is a %s, not a number\n", key, o->getMetaClass()->getClassName());
++	}
+ 	return n != NULL ? n->unsigned32BitValue() : def;
+ }
+ 

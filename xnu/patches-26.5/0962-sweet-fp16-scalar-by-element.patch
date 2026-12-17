@@ -1,0 +1,46 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1421,8 +1421,11 @@
+ 	bool v3    = (w & 0x9F60C400) == 0x0E400400;
+ 	bool v2    = (w & 0x9F7E0C00) == 0x0E780800;
+ 	bool vel   = (w & 0x9FC00400) == 0x0F000000 && ((w >> 12) & 15) != 0 && (((w >> 12) & 15) == 1 || ((w >> 12) & 15) == 5 || ((w >> 12) & 15) == 9);
++	/* xnu 0962: the scalar by-element form, FMLA/FMLS/FMUL/FMULX Hd, Hn, Vm.H[i] (01 U 11111 00 L M Rm opc H 0 Rn Rd).
++	 * iOS 26 SpringBoard died 4x on 0x5f309001 = fmul h1, h0, v0.h[3] (r26-gl1). */
++	bool svel  = (w & 0xDFC00400) == 0x5F000000 && (((w >> 12) & 15) == 1 || ((w >> 12) & 15) == 5 || ((w >> 12) & 15) == 9);
+ 	bool s3s   = (w & 0xDF60C400) == 0x5E400400;
+-	if (!(sc2 || sc1 || scmp || sccmp || scsel || simm || s3 || sconv || v3 || v2 || vel || s3s)) {
++	if (!(sc2 || sc1 || scmp || sccmp || scsel || simm || s3 || sconv || v3 || v2 || vel || s3s || svel)) {
+ 		return false;
+ 	}
+ 	if (sc1 && ((w >> 15) & 63) >= 4 && ((w >> 15) & 63) <= 7) {
+@@ -1529,10 +1532,10 @@
+ 		default: ok = false; break;
+ 		}
+ 		gpr = sf ? r : (uint32_t)r;
+-	} else if (v3 || vel || s3s) {
++	} else if (v3 || vel || s3s || svel) {
+ 		bool qf = (w >> 30) & 1, u = (w >> 29) & 1, a = (w >> 23) & 1;
+ 		unsigned op = (w >> 11) & 7, sel;
+-		if (vel) {
++		if (vel || svel) {
+ 			/* by element: Vm is v0-v15 (M is index bit), index H:L:M */
+ 			unsigned idx = ((w >> 11) & 1) << 2 | ((w >> 21) & 1) << 1 | ((w >> 20) & 1);
+ 			uint16_t e = (uint16_t)(q[(w >> 16) & 15] >> (16 * idx));
+@@ -1548,7 +1551,7 @@
+ 			}
+ 			u = sel >> 4; a = (sel >> 3) & 1; op = sel & 7;
+ 		}
+-		if (s3s) {
++		if (s3s || svel) {
+ 			qf = false;
+ 		}
+ 		bool pair = false;
+@@ -1583,7 +1586,7 @@
+ 		if (vel && ((w >> 12) & 15) == 9 && !((w >> 29) & 1)) {
+ 			/* FMUL by element is u=0 here; table above maps it through 0x13 */
+ 		}
+-		kind = s3s ? H : (qf ? V8 : V4);
++		kind = (s3s || svel) ? H : (qf ? V8 : V4);
+ 	} else if (v2) {
+ 		bool qf = (w >> 30) & 1, u = (w >> 29) & 1, a = (w >> 23) & 1;
+ 		unsigned op = (w >> 12) & 31;

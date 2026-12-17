@@ -1,0 +1,32 @@
+From d9b9aa47983daf6435bbd2a2c2eb2f200cba468b Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 14:09:55 -0600
+Subject: [PATCH] 0954 fix panic_active declaration in the screen log
+
+---
+ bsd/dev/sweet_ufs.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index dd5aff2..c8253ab 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -40,6 +40,7 @@
+ #include <vm/vm_kern_xnu.h> /* xnu-11417: kmem_alloc*, KMA_* */
+ #endif
+ #include <pexpert/pexpert.h>
++#include <kern/debug.h>
+ #include <pexpert/device_tree.h>
+ #include <libkern/libkern.h>
+ #include <machine/atomic.h>
+@@ -2404,7 +2405,6 @@ sweet_log_append(const char *c, int size)
+ 		/* xnu 0950: like iOS 16, stop drawing once iOS presents its own frames (sweetfb_noconsole swaps set
+ 		 * sweet_console_muted); a panic draws again. The text always stays in the log. */
+ 		extern int sweet_console_muted;
+-		extern boolean_t panic_active(void);
+ 		if (screen && (!sweet_console_muted || panic_active()) && os_atomic_cmpxchg(&drawing, 0, 1, acquire)) {
+ 			for (int i = 0; i < size; i++) {
+ 				sweet_early_putc(c[i]);
+-- 
+2.50.1 (Apple Git-155)
+

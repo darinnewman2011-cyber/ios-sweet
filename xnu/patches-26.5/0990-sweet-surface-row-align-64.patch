@@ -1,0 +1,20 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -315,6 +315,16 @@
+ 	    sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement));
+ 	if (s->bytesPerRow < (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
+ 		return kIOReturnBadArgument;
++	}
++	/*
++	 * xnu26 0990: rows padded to SWEET_SURFACE_ROW_ALIGN (64) as the limits reply promises, unless the surface wraps the
++	 * creator's own memory (IOSurfaceAddress: its layout is fixed) or has planes. CoreAnimation needs 64-byte rows to
++	 * use a surface as a GPU texture ("IOSurface ... doesn't have the proper data alignment! Expected 64 base address
++	 * and 64 row byte alignment", SpringBoard); otherwise it takes CoreGraphics' CPU image path (CGImageTextureData),
++	 * where SpringBoard kept crashing. Clients read the final value back (IOSurfaceGetBytesPerRow).
++	 */
++	if (props->getObject("IOSurfaceAddress") == NULL && props->getObject("IOSurfacePlaneInfo") == NULL) {
++		s->bytesPerRow = (s->bytesPerRow + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint32_t)(SWEET_SURFACE_ROW_ALIGN - 1);
+ 	}
+ 	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
+ 

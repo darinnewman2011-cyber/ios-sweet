@@ -1,0 +1,82 @@
+From dad1797f7a4c0b4e48efb33db3719de895adc169 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 14:04:10 -0600
+Subject: [PATCH] 0952 AMFI 0x60/0x5f answers; AKS identity wrap/unwrap + zero
+ answers for 31/34/93/142
+
+---
+ bsd/kern/sweet_amfi.c              | 10 +++++++++
+ iokit/Kernel/arm/SweetKeyStore.cpp | 36 ++++++++++++++++++++++++++++++
+ 2 files changed, 46 insertions(+)
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index faf6b42..3e2f5cf 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -548,6 +548,16 @@ sweet_amfi_dyld_syscall(__unused struct proc *p, int call, user_addr_t arg)
+ 	uint64_t flags = SWEET_AMFI_DYLD_ALLOW_ALL;
+ 	int error;
+ 
++	if (call == 0x60) {
++		/* xnu 0952: amfi_interface_query_bootarg_state: u64 in/out -> 0 = no AMFI boot-args (like a retail iPhone) */
++		uint64_t st = 0;
++		return arg != USER_ADDR_NULL ? copyout(&st, arg, sizeof(st)) : EINVAL;
++	}
++	if (call == 0x5f) {
++		/* xnu 0952: amfi_interface_cdhash_in_trustcache: {cdhash[20], pad, u64 result @0x18} -> 0 = not in it */
++		uint64_t res = 0;
++		return arg != USER_ADDR_NULL ? copyout(&res, arg + 0x18, sizeof(res)) : EINVAL;
++	}
+ 	if (call == 0x66) {
+ 		/*
+ 		 * xnu 0945: amfi_launch_constraint_matches_process (libxpc lightweight code requirements, iOS 17+).
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index 5970494..e360995 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -228,6 +228,42 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		args->scalarOutputCount = 0;
+ 		ret = sweet_aks_device_state(args);
+ 		break;
++	case kAKSWrapKey:
++	case kAKSUnwrapKey: {
++		/*
++		 * xnu 0952: no Secure Enclave on the A8 -> identity wrap/unwrap (the "wrapped" key is the key), so
++		 * securityd's keychain round-trips stay consistent instead of failing (38 refusals per boot on iOS 26).
++		 */
++		uint32_t n = args->structureInputDescriptor != NULL ? (uint32_t)args->structureInputDescriptor->getLength()
++		    : args->structureInputSize;
++		uint8_t kbuf[512];
++		if (n > sizeof(kbuf)) {
++			ret = kIOReturnNoSpace;
++			break;
++		}
++		if (args->structureInputDescriptor != NULL) {
++			args->structureInputDescriptor->readBytes(0, kbuf, n);
++		} else if (n) {
++			memcpy(kbuf, args->structureInput, n);
++		}
++		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++			args->scalarOutput[i] = 0;
++		}
++		ret = sweet_aks_struct_out(args, kbuf, n);
++		break;
++	}
++	case 31:        /* profiled */
++	case 34:        /* datamigrator */
++	case 93:        /* datamigrator */
++	case 142:       /* ReportCrash */
++		/* xnu 0952: answer with zeroed outputs instead of "unsupported" (logged per call below) */
++		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++			args->scalarOutput[i] = 0;
++		}
++		if (args->structureOutputDescriptor == NULL) {
++			args->structureOutputSize = 0;
++		}
++		break;
+ 	case 107:
+ 		/* iOS 26 keybagd asks this once at start (one scalar out); unanswered it stops keybagd's setup, and
+ 		 * usermanagerd then never finishes (no personas -> no containers). Answer 0. */
+-- 
+2.50.1 (Apple Git-155)
+

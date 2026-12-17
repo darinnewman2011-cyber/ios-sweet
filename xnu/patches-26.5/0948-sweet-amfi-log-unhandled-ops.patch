@@ -1,0 +1,45 @@
+From 7edc4d5dfc7ec6e2f8be0e0adb5b3419a32e3402 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 13:41:42 -0600
+Subject: [PATCH] 0948 log unhandled AMFI policy ops
+
+---
+ bsd/kern/sweet_amfi.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 4f0c442..59d275c 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -566,7 +566,7 @@ sweet_amfi_dyld_syscall(__unused struct proc *p, int call, user_addr_t arg)
+ 		if (errp != USER_ADDR_NULL && copyout(&zero, errp, sizeof(zero))) {
+ 			return EFAULT;
+ 		}
+-		if (sweet_lwcr_n++ < 20) {
++		if (sweet_lwcr_n++ < 200) {
+ 			extern void sweet_logf(const char *fmt, ...);
+ 			char name[32];
+ 			proc_selfname(name, sizeof(name));
+@@ -575,6 +575,19 @@ sweet_amfi_dyld_syscall(__unused struct proc *p, int call, user_addr_t arg)
+ 		return 0;
+ 	}
+ 	if (call != SWEET_AMFI_CHECK_DYLD_POLICY) {
++		/* xnu 0948: log AMFI policy calls we don't answer (which op does libxpc's LWCR check use?) */
++		static int sweet_amfi_unk_n;
++		if (sweet_amfi_unk_n++ < 40) {
++			extern void sweet_logf(const char *fmt, ...);
++			uint64_t w[8] = { 0 };
++			char name[32];
++			proc_selfname(name, sizeof(name));
++			if (arg != USER_ADDR_NULL) {
++				(void)copyin(arg, w, sizeof(w));
++			}
++			sweet_logf("SWEET AMFI: %s: unhandled op 0x%x args %llx %llx %llx %llx %llx %llx %llx %llx\n", name, call,
++			    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++		}
+ 		return ENOPOLICY;
+ 	}
+ 	error = copyin(arg, &args, sizeof(args));
+-- 
+2.50.1 (Apple Git-155)
+

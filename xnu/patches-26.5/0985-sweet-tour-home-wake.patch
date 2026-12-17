@@ -1,0 +1,45 @@
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -398,6 +398,9 @@
+ 	uint16_t steps, pause;
+ 	const char *what;
+ } sweet_tour[] = {
++	/* xnu26 0985: x0 < 0 = press Home (wakes the screen: iOS auto-locks between loops, and touches on a dark screen
++	 * are suppressed -- tour 1 found SpringBoard "screenWasOff:YES" on every unlock) */
++	{ -1, 0, 0, 0, 0, 3000, "home button (wake)" },
+ 	{ 540, SWEET_TOUCH_PANEL_H - 40, 540, 900, 12, 12000, "unlock / home" },
+ 	{ 200, 15, 200, 1500, 12, 10000, "notification center" },
+ 	{ 540, SWEET_TOUCH_PANEL_H - 40, 540, 900, 12, 8000, "close it" },
+@@ -517,6 +520,8 @@
+ 	IOLog("SWEET HID: touch registered (swipe test after %u s, tour after %u s)\n", fTouchTestSecs, fTourSecs);
+ 	return true;
+ }
++
++extern "C" void sweet_hid_key(int key, int down);   /* below: 0 power, 1 vol up, 2 vol down, 3 home */
+ 
+ void
+ SweetHIDTouch::tourFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -527,6 +532,22 @@
+ 	unsigned steps = g->steps;
+ 	unsigned k = self->fTourStep;
+ 
++	if (g->x0 < 0) {                        /* a Home press: down now, up 120 ms later */
++		if (k == 0) {
++			IOLog("SWEET HID: tour %u.%u %s\n", self->fTourLoops + 1, self->fTourGesture % count + 1, g->what);
++			sweet_hid_key(3, 1);
++			self->fTourStep = 1;
++			sender->setTimeoutMS(120);
++		} else {
++			sweet_hid_key(3, 0);
++			self->fTourStep = 0;
++			if (++self->fTourGesture % count == 0) {
++				self->fTourLoops++;
++			}
++			sender->setTimeoutMS(g->pause);
++		}
++		return;
++	}
+ 	if (k == 0) {
+ 		IOLog("SWEET HID: tour %u.%u %s\n", self->fTourLoops + 1, self->fTourGesture % count + 1, g->what);
+ 		self->touch(0, true, g->x0, g->y0);

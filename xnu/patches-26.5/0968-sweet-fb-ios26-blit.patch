@@ -1,0 +1,35 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-11-26 03:03:33
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-11-26 03:03:33
+@@ -658,6 +658,32 @@
+ 			break;
+ 		}
+ 		memcpy(rec, (const uint8_t *)args->structureInput + skip, sizeof(rec));
++		if (skip != 0) {
++			/* xnu 0968: iOS 26 hands the composited frame over as a BLIT (kern_SwapSetBlit): count u32 at record
++			 * 0x442 (object+0x45a, at most 6), entries of 0x24 bytes at 0x446: surface id, source x y w h,
++			 * destination x y w h (int32). Layer 0 then comes enabled with no surface (r26-gl8/m1: ~80000 swaps,
++			 * mask 0x1, surfaces 0). The first blit becomes layer 0 in the iOS 16 layout present() reads. */
++			const uint8_t *in = (const uint8_t *)args->structureInput;
++			uint32_t nblit = get32(in, 0x442);
++			static unsigned sweet_fb_blit_logged;
++			if (nblit != 0 && nblit <= 6) {
++				const uint8_t *b0 = in + 0x446;
++				uint32_t sid = get32(b0, 0);
++				if (sweet_fb_blit_logged < 12) {
++					sweet_fb_blit_logged++;
++					IOLog("SWEET FB: iOS 26 blit x%u: surface %u src %d,%d %dx%d dst %d,%d %dx%d\n", nblit, sid,
++					    (int32_t)get32(b0, 4), (int32_t)get32(b0, 8), (int32_t)get32(b0, 12), (int32_t)get32(b0, 16),
++					    (int32_t)get32(b0, 20), (int32_t)get32(b0, 24), (int32_t)get32(b0, 28), (int32_t)get32(b0, 32));
++				}
++				if (sid != 0 && get32(rec, 0x54) == 0) {
++					uint32_t mask = get32(rec, 0x104) | 1u;
++					memcpy(rec + 0x54, &sid, 4);
++					memcpy(rec + 0x104, &mask, 4);
++					memcpy(rec + 0x64, b0 + 4, 16);        /* source rectangle */
++					memcpy(rec + 0xc4, b0 + 20, 16);       /* destination rectangle */
++				}
++			}
++		}
+ 		fFB->swap(rec);
+ 		break;
+ 	}

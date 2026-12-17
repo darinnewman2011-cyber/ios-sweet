@@ -1,0 +1,42 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -352,6 +352,20 @@
+ 			uint32_t pw = usb_rd(ucon, 0x24);
+ 			a8_usb_wr(ucon, 0x24, pw & ~3u);
+ 			printf("SWEET USB: PWR 0x%08x -> 0x%08x (TEST_POWERDOWN_HSP/SSP cleared)\n", pw, usb_rd(ucon, 0x24));
++		}
++	}
++	/* xnu 1012 (boot-arg sweetusbpipe=1): Samsung's phy-exynos-usbdrd3.c utmi_init calls phy_exynos_usb_v3p1_pipe_ovrd()
++	 * right after the PHY enable: LINK_CTRL PIPE3_FORCE_EN (16) + FORCE_RX_ELEC_IDLE (18), FORCE_PHY_STATUS (17) cleared,
++	 * and COMBO_PMA_CTRL (+0x48) PMA_LOW_PWRN (4) -- the link then never waits on the (unused) USB3 PIPE side. Ours
++	 * had LINK_CTRL 0x43ff0 (bit 16 clear). TWRP (adb working): GUSB3PIPECTL 0x110c0002 (no SUSPHY), GCTL bit 0 set. */
++	{
++		unsigned pipe = 0;
++		if (PE_parse_boot_argn("sweetusbpipe", &pipe, sizeof(pipe)) && pipe) {
++			uint32_t lc = usb_rd(ucon, 0x04), pma = usb_rd(ucon, 0x48);
++			a8_usb_wr(ucon, 0x04, (lc | (1u << 16) | (1u << 18)) & ~(1u << 17));
++			a8_usb_wr(ucon, 0x48, pma | (1u << 4));
++			printf("SWEET USB: pipe_ovrd: LINK_CTRL 0x%08x -> 0x%08x, COMBO_PMA_CTRL 0x%08x -> 0x%08x\n", lc,
++			    usb_rd(ucon, 0x04), pma, usb_rd(ucon, 0x48));
+ 		}
+ 	}
+ 	a8_usb_show(ucon, "after");
+@@ -1201,7 +1215,17 @@
+ 	 * GUSB3PIPECTL.SUSPHY (bit 17) clear the core waits for a PIPE clock that never comes and endpoint commands
+ 	 * stall (ios110g: SETEPCONFIG ep0 timed out, CMDACT stuck). Linux dwc3_phy_setup sets it.
+ 	 */
+-	dwc_wr(0xc2c0, dwc_rd(0xc2c0) | (1u << 17));
++	{
++		/* xnu 1012: with sweetusbpipe=1 the PIPE side is forced (pipe_ovrd), so do as TWRP: no GUSB3PIPECTL SUSPHY,
++		 * and GCTL DSBLCLKGTNG (bit 0) set */
++		unsigned pipe = 0;
++		if (PE_parse_boot_argn("sweetusbpipe", &pipe, sizeof(pipe)) && pipe) {
++			dwc_wr(GCTL, dwc_rd(GCTL) | 1u);
++			printf("SWEET USB: TWRP-like: GUSB3PIPECTL 0x%08x (SUSPHY left as is), GCTL 0x%08x\n", dwc_rd(0xc2c0), dwc_rd(GCTL));
++		} else {
++			dwc_wr(0xc2c0, dwc_rd(0xc2c0) | (1u << 17));
++		}
++	}
+ #endif
+ 
+ 	dwc_wr(GEVNTADRLO, (uint32_t)(ud.dma_pa + UD_EVT));

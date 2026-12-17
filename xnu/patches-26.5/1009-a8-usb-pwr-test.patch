@@ -1,0 +1,20 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -343,6 +343,17 @@
+ 	a8_usb_wr(ucon, UCON_UTMI, usb_rd(ucon, UCON_UTMI) | UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID);
+ 	a8_usb_wr(ucon, UCON_HSP, usb_rd(ucon, UCON_HSP) | HSP_VBUSVLDEXTSEL | HSP_VBUSVLDEXT);
+ 	a8_usb_wr(ucon, UCON_LINK_PORT, usb_rd(ucon, UCON_LINK_PORT) | LINKPORT_SEL_OCD_U3U2);
++	/* xnu 1009 (boot-arg sweetusbpwr=1): USBCON PWR (+0x24) reads 0x3 = TEST_POWERDOWN_SSP | TEST_POWERDOWN_HSP
++	 * (test 22b) while the line stays SE0; Samsung only clears SSP on version-5 PHYs. Try the USB 2.0 PHY with HSP
++	 * (and the unused SSP) cleared. */
++	{
++		unsigned pwr_on = 0;
++		if (PE_parse_boot_argn("sweetusbpwr", &pwr_on, sizeof(pwr_on)) && pwr_on) {
++			uint32_t pw = usb_rd(ucon, 0x24);
++			a8_usb_wr(ucon, 0x24, pw & ~3u);
++			printf("SWEET USB: PWR 0x%08x -> 0x%08x (TEST_POWERDOWN_HSP/SSP cleared)\n", pw, usb_rd(ucon, 0x24));
++		}
++	}
+ 	a8_usb_show(ucon, "after");
+ 	a8u.step = 3;
+ 

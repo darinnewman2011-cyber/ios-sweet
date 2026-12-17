@@ -1,0 +1,36 @@
+From 771bcde528a4ab2a5ce575a3d597dfc41dff8e26 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Wed, 25 Nov 2026 10:42:25 -0600
+Subject: [PATCH] 0942 mach_port_is_connection_for_service: success without
+ filter callbacks
+
+---
+ osfmk/ipc/mach_port.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
+index 7ef6a22..b1f7bfe 100644
+--- a/osfmk/ipc/mach_port.c
++++ b/osfmk/ipc/mach_port.c
+@@ -2971,7 +2971,18 @@ mach_port_is_connection_for_service(
+ 	}
+ 
+ 	if (!mach_msg_filter_at_least(MACH_MSG_FILTER_CALLBACKS_VERSION_1)) {
++#if defined(SWEET)
++		/*
++		 * xnu 0942: the callbacks come from Apple's Sandbox kext, which the A8 doesn't have. Without them iOS 26's
++		 * libxpc took KERN_NOT_SUPPORTED as a bad connection ("Bogus check-in attempt. Ignoring.") and every XPC
++		 * service dropped every new client (usermanagerd -> no personas -> _container_init error 5). With no filter
++		 * there is nothing to check: answer like a service port without a sandbox label.
++		 */
++		*filter_policy_id = 0;
++		return KERN_SUCCESS;
++#else
+ 		return KERN_NOT_SUPPORTED;
++#endif
+ 	}
+ 
+ 	ret = ipc_port_translate_receive(space, service_port_name, &service_port);
+-- 
+2.50.1 (Apple Git-155)
+

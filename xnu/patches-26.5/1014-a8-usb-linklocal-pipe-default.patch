@@ -1,0 +1,45 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -359,8 +359,9 @@
+ 	 * and COMBO_PMA_CTRL (+0x48) PMA_LOW_PWRN (4) -- the link then never waits on the (unused) USB3 PIPE side. Ours
+ 	 * had LINK_CTRL 0x43ff0 (bit 16 clear). TWRP (adb working): GUSB3PIPECTL 0x110c0002 (no SUSPHY), GCTL bit 0 set. */
+ 	{
+-		unsigned pipe = 0;
+-		if (PE_parse_boot_argn("sweetusbpipe", &pipe, sizeof(pipe)) && pipe) {
++		unsigned pipe = 1;          /* xnu 1014: on by default (USB works with it, 2026-11-28); sweetusbpipe=0 off */
++		(void)PE_parse_boot_argn("sweetusbpipe", &pipe, sizeof(pipe));
++		if (pipe) {
+ 			uint32_t lc = usb_rd(ucon, 0x04), pma = usb_rd(ucon, 0x48);
+ 			a8_usb_wr(ucon, 0x04, (lc | (1u << 16) | (1u << 18)) & ~(1u << 17));
+ 			a8_usb_wr(ucon, 0x48, pma | (1u << 4));
+@@ -1020,6 +1021,18 @@
+ 		a->sin_family = AF_INET;
+ 		a->sin_addr.s_addr = htonl(0xc0a807ff);
+ 		err = sock_ioctl(so, SIOCAIFADDR, &ifra);
++		/* xnu 1014: and a link-local alias, 169.254.77.2/16: a Mac with nothing configured on its "Sweet iOS" Ethernet
++		 * gives itself a 169.254.x.x address and reaches the phone with no setup (SSH over USB, Darin 2026-11-28) */
++		if (err == 0) {
++			a = (struct sockaddr_in *)&ifra.ifra_addr;
++			a->sin_addr.s_addr = htonl(0xa9fe4d02);         /* 169.254.77.2 */
++			a = (struct sockaddr_in *)&ifra.ifra_mask;
++			a->sin_addr.s_addr = htonl(0xffff0000);
++			a = (struct sockaddr_in *)&ifra.ifra_broadaddr;
++			a->sin_addr.s_addr = htonl(0xa9feffff);
++			int e2 = sock_ioctl(so, SIOCAIFADDR, &ifra);
++			printf("SWEET USB: ue0 alias 169.254.77.2/16 %s (err %d)\n", e2 ? "NOT added" : "added", e2);
++		}
+ 		sock_close(so);
+ 	}
+ 	ifnet_set_flags(ud.ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
+@@ -1218,8 +1231,9 @@
+ 	{
+ 		/* xnu 1012: with sweetusbpipe=1 the PIPE side is forced (pipe_ovrd), so do as TWRP: no GUSB3PIPECTL SUSPHY,
+ 		 * and GCTL DSBLCLKGTNG (bit 0) set */
+-		unsigned pipe = 0;
+-		if (PE_parse_boot_argn("sweetusbpipe", &pipe, sizeof(pipe)) && pipe) {
++		unsigned pipe = 1;          /* xnu 1014: on by default (USB works with it, 2026-11-28); sweetusbpipe=0 off */
++		(void)PE_parse_boot_argn("sweetusbpipe", &pipe, sizeof(pipe));
++		if (pipe) {
+ 			dwc_wr(GCTL, dwc_rd(GCTL) | 1u);
+ 			printf("SWEET USB: TWRP-like: GUSB3PIPECTL 0x%08x (SUSPHY left as is), GCTL 0x%08x\n", dwc_rd(0xc2c0), dwc_rd(GCTL));
+ 		} else {

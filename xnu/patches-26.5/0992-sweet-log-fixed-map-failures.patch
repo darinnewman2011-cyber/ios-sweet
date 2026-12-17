@@ -1,0 +1,84 @@
+diff --git a/osfmk/vm/vm_user.c b/osfmk/vm/vm_user.c
+--- a/osfmk/vm/vm_user.c
++++ b/osfmk/vm/vm_user.c
+@@ -825,6 +825,29 @@
+  *	a whole memory object
+  *
+  */
++
++/* xnu26 0992: a failing FIXED map/remap from user space, logged (64 at most): ImageIO in SpringBoard reserves a range
++ * (prot NONE, tag 70) and fills it later; that fill apparently fails on the A8 and CoreGraphics then faults on the
++ * reservation (the SIGBUS that keeps restarting SpringBoard). */
++extern void sweet_logf(const char *fmt, ...);
++extern void proc_selfname(char *buf, int size);
++static int sweet_fixed_fail_logged;
++static void
++sweet_log_fixed_fail(const char *what, uint64_t addr, uint64_t size, int flags, kern_return_t kr)
++{
++	if (kr == KERN_SUCCESS || (flags & VM_FLAGS_ANYWHERE) || sweet_fixed_fail_logged >= 64) {   /* FIXED is 0 */
++		return;
++	}
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	if (strcmp(name, "SpringBoard") != 0) {   /* dyld's own fixed probes at launch fail by design */
++		return;
++	}
++	sweet_fixed_fail_logged++;
++	sweet_logf("SWEET VMFIX: %s %s addr 0x%llx size 0x%llx flags 0x%x -> %d\n", name, what, (unsigned long long)addr,
++	    (unsigned long long)size, flags, kr);
++}
++
+ kern_return_t
+ mach_vm_map_external(
+ 	vm_map_t                target_map,
+@@ -847,11 +870,14 @@
+ 	}
+ 
+ 	vm_map_kernel_flags_set_vmflags(&vmk_flags, flags);
++	uint64_t sweet_at = (uint64_t)VM_SANITIZE_UNSAFE_UNWRAP(*address);
+ 	/* range_id is set by mach_vm_map_kernel */
+-	return mach_vm_map_kernel(target_map, address, initial_size, mask,
++	kern_return_t kr = mach_vm_map_kernel(target_map, address, initial_size, mask,
+ 	           vmk_flags, port, offset, copy,
+ 	           cur_protection, max_protection,
+ 	           inheritance);
++	sweet_log_fixed_fail("mach_vm_map", sweet_at, (uint64_t)VM_SANITIZE_UNSAFE_UNWRAP(initial_size), flags, kr);
++	return kr;
+ }
+ 
+ /* legacy interface */
+@@ -984,6 +1010,7 @@
+ 		src_map = convert_port_to_map(src_tport);
+ 	}
+ 
++	uint64_t sweet_at = (uint64_t)VM_SANITIZE_UNSAFE_UNWRAP(*address);
+ 	/* range_id is set by vm_map_remap */
+ 	kr = vm_map_remap(target_map,
+ 	    address,
+@@ -998,6 +1025,7 @@
+ 	    inheritance);
+ 
+ 	vm_map_deallocate(src_map);
++	sweet_log_fixed_fail("mach_vm_remap_new", sweet_at, (uint64_t)VM_SANITIZE_UNSAFE_UNWRAP(size), flags, kr);
+ 
+ 	if (kr == KERN_SUCCESS) {
+ 		ipc_port_release_send(src_tport);  /* consume on success */
+@@ -1043,7 +1071,8 @@
+ 	vmk_flags.vmkf_remap_legacy_mode = true;
+ 
+ 	/* range_id is set by vm_map_remap */
+-	return vm_map_remap(target_map,
++	uint64_t sweet_at = (uint64_t)VM_SANITIZE_UNSAFE_UNWRAP(*address);
++	kern_return_t kr = vm_map_remap(target_map,
+ 	           address,
+ 	           size,
+ 	           mask,
+@@ -1054,6 +1083,8 @@
+ 	           cur_protection,
+ 	           max_protection,
+ 	           inheritance);
++	sweet_log_fixed_fail("mach_vm_remap", sweet_at, (uint64_t)VM_SANITIZE_UNSAFE_UNWRAP(size), flags, kr);
++	return kr;
+ }
+ 
+ /*
